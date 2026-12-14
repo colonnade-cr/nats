@@ -1,0 +1,19 @@
+name: querious-nats
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  NATS and JetStream streaming source and sink connectors for Querious (powered by jgaskins/nats).
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-connectors:
+    github: querious-cr/connectors
+    branch: main
+  nats:
+    github: jgaskins/nats
+    version: ~> 1.8.0
