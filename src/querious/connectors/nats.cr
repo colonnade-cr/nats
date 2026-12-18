@@ -684,22 +684,22 @@ module Querious
           ncols.times do |ci|
             dt = plans_ptr[ci].data_type
             b : FastColBuilder = case dt.kind
-                                 when .int8?      then Columnar::PrimitiveArrayBuilder(Int8).new(est_rows, pool: pool, data_type: dt)
-                                 when .int16?     then Columnar::PrimitiveArrayBuilder(Int16).new(est_rows, pool: pool, data_type: dt)
-                                 when .int32?     then Columnar::PrimitiveArrayBuilder(Int32).new(est_rows, pool: pool, data_type: dt)
-                                 when .int64?     then Columnar::PrimitiveArrayBuilder(Int64).new(est_rows, pool: pool, data_type: dt)
-                                 when .uint8?     then Columnar::PrimitiveArrayBuilder(UInt8).new(est_rows, pool: pool, data_type: dt)
-                                 when .uint16?    then Columnar::PrimitiveArrayBuilder(UInt16).new(est_rows, pool: pool, data_type: dt)
-                                 when .uint32?    then Columnar::PrimitiveArrayBuilder(UInt32).new(est_rows, pool: pool, data_type: dt)
-                                 when .uint64?    then Columnar::PrimitiveArrayBuilder(UInt64).new(est_rows, pool: pool, data_type: dt)
-                                 when .float32?   then Columnar::PrimitiveArrayBuilder(Float32).new(est_rows, pool: pool, data_type: dt)
-                                 when .float64?   then Columnar::PrimitiveArrayBuilder(Float64).new(est_rows, pool: pool, data_type: dt)
-                                 when .boolean?   then FastBoolBuilder.new(est_rows, pool)
-                                 when .utf8_view? then Columnar::Utf8ViewArrayBuilder.new(est_rows, pool: pool)
-                                 else
-                                   builders.each(&.release)
-                                   return nil
-                                 end
+            when .int8?      then Columnar::PrimitiveArrayBuilder(Int8).new(est_rows, pool: pool, data_type: dt)
+            when .int16?     then Columnar::PrimitiveArrayBuilder(Int16).new(est_rows, pool: pool, data_type: dt)
+            when .int32?     then Columnar::PrimitiveArrayBuilder(Int32).new(est_rows, pool: pool, data_type: dt)
+            when .int64?     then Columnar::PrimitiveArrayBuilder(Int64).new(est_rows, pool: pool, data_type: dt)
+            when .uint8?     then Columnar::PrimitiveArrayBuilder(UInt8).new(est_rows, pool: pool, data_type: dt)
+            when .uint16?    then Columnar::PrimitiveArrayBuilder(UInt16).new(est_rows, pool: pool, data_type: dt)
+            when .uint32?    then Columnar::PrimitiveArrayBuilder(UInt32).new(est_rows, pool: pool, data_type: dt)
+            when .uint64?    then Columnar::PrimitiveArrayBuilder(UInt64).new(est_rows, pool: pool, data_type: dt)
+            when .float32?   then Columnar::PrimitiveArrayBuilder(Float32).new(est_rows, pool: pool, data_type: dt)
+            when .float64?   then Columnar::PrimitiveArrayBuilder(Float64).new(est_rows, pool: pool, data_type: dt)
+            when .boolean?   then FastBoolBuilder.new(est_rows, pool)
+            when .utf8_view? then Columnar::Utf8ViewArrayBuilder.new(est_rows, pool: pool)
+            else
+              builders.each(&.release)
+              return nil
+            end
             builders << b
           end
 
