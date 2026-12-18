@@ -239,8 +239,13 @@ module Querious
             end
           end
 
-          # Flush SUB command immediately so server registers subscription without delay.
-          @client.flush! rescue nil
+          # Synchronize SUB registration with the NATS server (PING/PONG RTT) so
+          # publishers on other connections cannot race ahead of the subscription.
+          begin
+            @client.flush
+          rescue
+            @client.flush! rescue nil
+          end
         end
 
         def next_message : StreamMessage
@@ -401,7 +406,7 @@ module Querious
             batch.release
           end
         end
-        @client.flush! if @flush
+        @client.flush if @flush
         written
       end
 

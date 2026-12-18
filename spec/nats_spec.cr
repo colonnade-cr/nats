@@ -5,12 +5,14 @@ require "./spec_helper"
 # (`INFO`, `CONNECT`, `PING`/`PONG`, `SUB`, `UNSUB`, `PUB` -> `MSG`)
 # so real `jgaskins/nats` `NATS::Client` instances connect over localhost TCP.
 private class MockNatsServer
-  record Sub, client : TCPSocket, mutex : Mutex, subject : String, sid : String
+  record Sub, client : TCPSocket, mutex : Mutex, subject : String, sid : String, queue_group : String?
 
   getter port : Int32
+  getter ping_count = Atomic(Int32).new(0)
   @server : TCPServer
   @subs = [] of Sub
   @subs_mutex = Mutex.new
+  @queue_rr = Hash(Tuple(String, String), Int32).new(0)
   @clients = [] of TCPSocket
   @closed = Atomic(Bool).new(false)
 
@@ -61,6 +63,7 @@ private class MockNatsServer
       next if line.empty?
 
       if line == "PING"
+        @ping_count.add(1)
         write_mutex.synchronize do
           sock << "PONG\r\n"
           sock.flush
@@ -70,8 +73,9 @@ private class MockNatsServer
       elsif line.starts_with?("SUB ")
         parts = line.split(' ')
         subject = parts[1]
+        queue_group = parts.size == 4 ? parts[2] : nil
         sid = parts.last
-        @subs_mutex.synchronize { @subs << Sub.new(sock, write_mutex, subject, sid) }
+        @subs_mutex.synchronize { @subs << Sub.new(sock, write_mutex, subject, sid, queue_group) }
       elsif line.starts_with?("UNSUB ")
         parts = line.split(' ')
         sid = parts[1]
@@ -84,7 +88,26 @@ private class MockNatsServer
         payload = Bytes.new(byte_len)
         sock.read_fully(payload) if byte_len > 0
         sock.gets # trailing \r\n
-        broadcast(subject, reply_to, payload)
+        broadcast(subject, reply_to, nil, payload)
+      elsif line.starts_with?("HPUB ")
+        parts = line.split(' ')
+        subject = parts[1]
+        if parts.size == 5
+          reply_to = parts[2]
+          hdr_len = parts[3].to_i
+          total_len = parts[4].to_i
+        else
+          reply_to = nil
+          hdr_len = parts[2].to_i
+          total_len = parts[3].to_i
+        end
+        hdr_bytes = Bytes.new(hdr_len)
+        sock.read_fully(hdr_bytes) if hdr_len > 0
+        body_len = total_len - hdr_len
+        payload = Bytes.new(body_len)
+        sock.read_fully(payload) if body_len > 0
+        sock.gets # trailing \r\n
+        broadcast(subject, reply_to, hdr_bytes, payload)
       end
     end
   rescue IO::Error
@@ -96,19 +119,46 @@ private class MockNatsServer
     sock.close rescue nil
   end
 
-  private def broadcast(subject : String, reply_to : String?, payload : Bytes) : Nil
+  private def broadcast(subject : String, reply_to : String?, headers : Bytes?, payload : Bytes) : Nil
     targets = @subs_mutex.synchronize do
-      @subs.select { |s| subject_matches?(s.subject, subject) }
+      matched = @subs.select { |s| subject_matches?(s.subject, subject) }
+      direct = [] of Sub
+      grouped = {} of String => Array(Sub)
+      matched.each do |s|
+        if qg = s.queue_group
+          (grouped[qg] ||= [] of Sub) << s
+        else
+          direct << s
+        end
+      end
+      grouped.each do |qg, members|
+        key = {subject, qg}
+        idx = @queue_rr[key] % members.size
+        @queue_rr[key] = idx + 1
+        direct << members[idx]
+      end
+      direct
     end
     targets.each do |sub|
       begin
         sub.mutex.synchronize do
-          sub.client << "MSG " << subject << ' ' << sub.sid << ' '
-          sub.client << reply_to << ' ' if reply_to
-          sub.client << payload.size << "\r\n"
-          sub.client.write(payload)
-          sub.client << "\r\n"
-          sub.client.flush
+          if hdrs = headers
+            total_len = hdrs.size + payload.size
+            sub.client << "HMSG " << subject << ' ' << sub.sid << ' '
+            sub.client << reply_to << ' ' if reply_to
+            sub.client << hdrs.size << ' ' << total_len << "\r\n"
+            sub.client.write(hdrs)
+            sub.client.write(payload)
+            sub.client << "\r\n"
+            sub.client.flush
+          else
+            sub.client << "MSG " << subject << ' ' << sub.sid << ' '
+            sub.client << reply_to << ' ' if reply_to
+            sub.client << payload.size << "\r\n"
+            sub.client.write(payload)
+            sub.client << "\r\n"
+            sub.client.flush
+          end
         end
       rescue IO::Error
       end
@@ -273,6 +323,83 @@ describe "Querious NATS Streaming Connector (NatsMessageAdapter, NatsSourceTable
       ensure
         pub_client.close rescue nil
         sub_client.close rescue nil
+        mock_server.close
+      end
+    end
+  end
+
+  it "synchronizes SUB registration via PING/PONG flush, decodes HMSG headers, distributes queue groups, and propagates decode errors with zero leaks" do
+    with_checked_pool do |pool|
+      mock_server = MockNatsServer.new
+      pub_client = NATS::Client.new(mock_server.uri)
+      sub1 = NATS::Client.new(mock_server.uri)
+      sub2 = NATS::Client.new(mock_server.uri)
+
+      begin
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+        # 1. Verify NatsSourceTable performs PING/PONG RTT flush inside NatsStream#initialize
+        #    so publishing immediately from pub_client without manual sub1.flush never races.
+        pings_before = mock_server.ping_count.get
+        session.register_table("sync_ticks", Querious::Connectors::NatsSourceTable.new(sub1, "ticks.sync", tick_schema))
+        sync_stream = session.execute_stream(session.sql("SELECT seq FROM sync_ticks LIMIT 2"))
+        mock_server.ping_count.get.should be > pings_before
+
+        # Publish with NATS headers (HPUB -> HMSG) immediately without manual sub1.flush!
+        hdrs = NATS::Headers.new
+        hdrs["X-Origin"] = "interop-regression"
+        pub_client.publish("ticks.sync", %({"seq":101,"symbol":"BTC","price":70000.0}), headers: hdrs)
+        pub_client.publish("ticks.sync", %({"seq":102,"symbol":"ETH","price":4000.0}), headers: hdrs)
+        pub_client.flush
+
+        got = sync_stream.collect_batches
+        seqs = [] of Int64
+        begin
+          got.each do |b|
+            c = b["seq"].as(Querious::Columnar::Int64Array)
+            b.row_count.times { |i| seqs << c[i].not_nil! }
+          end
+        ensure
+          got.each(&.release)
+        end
+        seqs.should eq([101_i64, 102_i64])
+
+        # 2. Queue group load distribution across two concurrent subscribers without duplicates
+        ch = Channel(Tuple(Int32, Int32)).new(32)
+        qs1 = sub1.subscribe("ticks.qgrp", queue_group: "workers") { |m| ch.send({1, m.data_string.to_i}) }
+        qs2 = sub2.subscribe("ticks.qgrp", queue_group: "workers") { |m| ch.send({2, m.data_string.to_i}) }
+        sub1.flush
+        sub2.flush
+
+        10.times { |i| pub_client.publish("ticks.qgrp", i.to_s) }
+        pub_client.flush
+
+        seen = Set(Int32).new
+        counts = {1 => 0, 2 => 0}
+        10.times do
+          w, id = ch.receive
+          seen.includes?(id).should be_false
+          seen.add(id)
+          counts[w] += 1
+        end
+        seen.size.should eq(10)
+        counts[1].should eq(5)
+        counts[2].should eq(5)
+        sub1.unsubscribe(qs1)
+        sub2.unsubscribe(qs2)
+
+        # 3. Malformed JSON error propagation with zero MemoryPool leaks
+        session.register_table("bad_ticks", Querious::Connectors::NatsSourceTable.new(sub1, "ticks.bad", tick_schema))
+        bad_stream = session.execute_stream(session.sql("SELECT seq FROM bad_ticks LIMIT 1"))
+        pub_client.publish("ticks.bad", "not-json{{{")
+        pub_client.flush
+        expect_raises(JSON::ParseException) do
+          bad_stream.collect_batches
+        end
+      ensure
+        pub_client.close rescue nil
+        sub1.close rescue nil
+        sub2.close rescue nil
         mock_server.close
       end
     end
