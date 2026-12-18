@@ -8,6 +8,918 @@ module Querious
     # NATS & JetStream Streaming Connector (powered by jgaskins/nats)
     # --------------------------------------------------------------------------
 
+    # High-throughput zero-DOM streaming JSON / NDJSON decoder directly into
+    # off-GC `Columnar::RecordBatch`es, with 100% fallback parity to `PayloadDecoder`
+    # on edge cases (malformed JSON, escapes, coercions, duplicate keys, nested types).
+    module FastNatsJsonDecoder
+      extend self
+
+      private POW10 = {
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+      }
+
+      private struct FieldPlan
+        getter name_ptr : Pointer(UInt8)
+        getter name_len : Int32
+        getter first_byte : UInt8
+        getter kind : Columnar::TypeKind
+        getter data_type : Columnar::DataType
+
+        def initialize(field : Columnar::Field)
+          @name_ptr = field.name.to_unsafe
+          @name_len = field.name.bytesize
+          @first_byte = @name_len > 0 ? @name_ptr[0] : 0_u8
+          @data_type = field.data_type
+          @kind = field.data_type.kind
+        end
+      end
+
+      def decode(
+        payload : String,
+        schema : Columnar::Schema,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch
+        bytes = payload.to_slice
+        result = try_decode(bytes, schema, pool)
+        return result if result
+        PayloadDecoder.decode(payload, schema, PayloadFormat::Json, pool)
+      end
+
+      def decode_bytes(
+        bytes : Bytes,
+        schema : Columnar::Schema,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch
+        result = try_decode(bytes, schema, pool)
+        return result if result
+        PayloadDecoder.decode(String.new(bytes), schema, PayloadFormat::Json, pool)
+      end
+
+      private def supported_schema?(schema : Columnar::Schema) : Bool
+        return false if schema.size == 0 || schema.size > 64
+        schema.fields.all? do |f|
+          case f.data_type.kind
+          when .int8?, .int16?, .int32?, .int64?,
+               .uint8?, .uint16?, .uint32?, .uint64?,
+               .float32?, .float64?, .boolean?, .utf8_view?
+            true
+          else
+            false
+          end
+        end
+      end
+
+      @[AlwaysInline]
+      private def ws?(b : UInt8) : Bool
+        b == 0x20_u8 || b == 0x0A_u8 || b == 0x0D_u8 || b == 0x09_u8
+      end
+
+      @[AlwaysInline]
+      private def skip_ws(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : Int32
+        while pos < limit && ws?(ptr[pos])
+          pos += 1
+        end
+        pos
+      end
+
+      @[AlwaysInline]
+      private def match_field(
+        plans : Pointer(FieldPlan),
+        ncols : Int32,
+        expected : Int32,
+        key_ptr : Pointer(UInt8),
+        key_len : Int32,
+      ) : Int32
+        return -1 if key_len == 0
+        fb = key_ptr[0]
+        if expected < ncols
+          fp = plans[expected]
+          if fp.name_len == key_len && fp.first_byte == fb &&
+             (key_len == 1 || Columnar::AlignedLibC.memcmp(fp.name_ptr.as(Void*), key_ptr.as(Void*), key_len.to_u64) == 0)
+            return expected
+          end
+        end
+        ncols.times do |i|
+          next if i == expected
+          fp = plans[i]
+          if fp.name_len == key_len && fp.first_byte == fb &&
+             (key_len == 1 || Columnar::AlignedLibC.memcmp(fp.name_ptr.as(Void*), key_ptr.as(Void*), key_len.to_u64) == 0)
+            return i
+          end
+        end
+        -1
+      end
+
+      @[AlwaysInline]
+      private def parse_unescaped_string(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Pointer(UInt8), Int32, Int32}
+        # Expects ptr[pos] == '"'
+        p = pos + 1
+        start = p
+        while p < limit
+          b = ptr[p]
+          if b == '"'.ord.to_u8
+            return {ptr + start, p - start, p + 1}
+          elsif b == '\\'.ord.to_u8 || b < 0x20_u8
+            return {Pointer(UInt8).null, -1, -1}
+          end
+          p += 1
+        end
+        {Pointer(UInt8).null, -1, -1}
+      end
+
+      @[AlwaysInline]
+      private def parse_i64(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Int64, Int32}
+        p = pos
+        return {0_i64, -1} if p >= limit
+        neg = false
+        if ptr[p] == '-'.ord.to_u8
+          neg = true
+          p += 1
+          return {0_i64, -1} if p >= limit
+        end
+        d0 = ptr[p] &- '0'.ord.to_u8
+        return {0_i64, -1} if d0 > 9_u8
+        if d0 == 0_u8 && p + 1 < limit && (ptr[p + 1] &- '0'.ord.to_u8) <= 9_u8
+          return {0_i64, -1} # invalid leading zero
+        end
+        val = d0.to_i64
+        digits = 1
+        p += 1
+        while p < limit
+          d = ptr[p] &- '0'.ord.to_u8
+          break if d > 9_u8
+          digits += 1
+          return {0_i64, -1} if digits > 18
+          val = val * 10_i64 + d.to_i64
+          p += 1
+        end
+        # Reject floats/exponents here so fallback handles float->int coercion cleanly
+        if p < limit
+          c = ptr[p]
+          return {0_i64, -1} if c == '.'.ord.to_u8 || c == 'e'.ord.to_u8 || c == 'E'.ord.to_u8
+        end
+        {neg ? -val : val, p}
+      end
+
+      @[AlwaysInline]
+      private def parse_u64(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {UInt64, Int32}
+        p = pos
+        return {0_u64, -1} if p >= limit
+        d0 = ptr[p] &- '0'.ord.to_u8
+        return {0_u64, -1} if d0 > 9_u8
+        if d0 == 0_u8 && p + 1 < limit && (ptr[p + 1] &- '0'.ord.to_u8) <= 9_u8
+          return {0_u64, -1}
+        end
+        val = d0.to_u64
+        digits = 1
+        p += 1
+        while p < limit
+          d = ptr[p] &- '0'.ord.to_u8
+          break if d > 9_u8
+          digits += 1
+          return {0_u64, -1} if digits > 19
+          val = val * 10_u64 + d.to_u64
+          p += 1
+        end
+        if p < limit
+          c = ptr[p]
+          return {0_u64, -1} if c == '.'.ord.to_u8 || c == 'e'.ord.to_u8 || c == 'E'.ord.to_u8
+        end
+        {val, p}
+      end
+
+      @[AlwaysInline]
+      private def parse_f64(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Float64, Int32}
+        start = pos
+        p = pos
+        return {0.0, -1} if p >= limit
+        neg = false
+        if ptr[p] == '-'.ord.to_u8
+          neg = true
+          p += 1
+          return {0.0, -1} if p >= limit
+        end
+        d0 = ptr[p] &- '0'.ord.to_u8
+        return {0.0, -1} if d0 > 9_u8
+        if d0 == 0_u8 && p + 1 < limit && (ptr[p + 1] &- '0'.ord.to_u8) <= 9_u8
+          return {0.0, -1}
+        end
+
+        mantissa = d0.to_u64
+        digits = 1
+        p += 1
+        while p < limit
+          d = ptr[p] &- '0'.ord.to_u8
+          break if d > 9_u8
+          digits += 1
+          mantissa = mantissa * 10_u64 + d.to_u64 if digits <= 15
+          p += 1
+        end
+
+        frac_digits = 0
+        if p < limit && ptr[p] == '.'.ord.to_u8
+          p += 1
+          return {0.0, -1} if p >= limit || (ptr[p] &- '0'.ord.to_u8) > 9_u8
+          while p < limit
+            d = ptr[p] &- '0'.ord.to_u8
+            break if d > 9_u8
+            digits += 1
+            frac_digits += 1
+            mantissa = mantissa * 10_u64 + d.to_u64 if digits <= 15
+            p += 1
+          end
+        end
+
+        has_exp = false
+        if p < limit && (ptr[p] == 'e'.ord.to_u8 || ptr[p] == 'E'.ord.to_u8)
+          has_exp = true
+          p += 1
+          p += 1 if p < limit && (ptr[p] == '+'.ord.to_u8 || ptr[p] == '-'.ord.to_u8)
+          return {0.0, -1} if p >= limit || (ptr[p] &- '0'.ord.to_u8) > 9_u8
+          while p < limit && (ptr[p] &- '0'.ord.to_u8) <= 9_u8
+            p += 1
+          end
+        end
+
+        if !has_exp && digits <= 15 && frac_digits <= 15
+          v = frac_digits == 0 ? mantissa.to_f64 : (mantissa.to_f64 / POW10[frac_digits])
+          {neg ? -v : v, p}
+        else
+          s = String.new(ptr + start, p - start)
+          f = s.to_f64?
+          return {0.0, -1} unless f
+          {f, p}
+        end
+      end
+
+      @[AlwaysInline]
+      private def parse_bool(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : {Bool, Int32}
+        if pos + 4 <= limit && ptr[pos] == 't'.ord.to_u8 &&
+           ptr[pos + 1] == 'r'.ord.to_u8 && ptr[pos + 2] == 'u'.ord.to_u8 && ptr[pos + 3] == 'e'.ord.to_u8
+          return {true, pos + 4}
+        elsif pos + 5 <= limit && ptr[pos] == 'f'.ord.to_u8 &&
+              ptr[pos + 1] == 'a'.ord.to_u8 && ptr[pos + 2] == 'l'.ord.to_u8 &&
+              ptr[pos + 3] == 's'.ord.to_u8 && ptr[pos + 4] == 'e'.ord.to_u8
+          return {false, pos + 5}
+        end
+        {false, -1}
+      end
+
+      @[AlwaysInline]
+      private def parse_null(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : Int32
+        if pos + 4 <= limit && ptr[pos] == 'n'.ord.to_u8 &&
+           ptr[pos + 1] == 'u'.ord.to_u8 && ptr[pos + 2] == 'l'.ord.to_u8 && ptr[pos + 3] == 'l'.ord.to_u8
+          return pos + 4
+        end
+        -1
+      end
+
+      private def skip_json_value(ptr : Pointer(UInt8), pos : Int32, limit : Int32) : Int32
+        return -1 if pos >= limit
+        case ptr[pos]
+        when '"'.ord.to_u8
+          p = pos + 1
+          while p < limit
+            b = ptr[p]
+            if b == '"'.ord.to_u8
+              return p + 1
+            elsif b == '\\'.ord.to_u8
+              p += 2
+              next
+            end
+            p += 1
+          end
+          -1
+        when '{'.ord.to_u8
+          p = skip_ws(ptr, pos + 1, limit)
+          return p + 1 if p < limit && ptr[p] == '}'.ord.to_u8
+          loop do
+            return -1 if p >= limit || ptr[p] != '"'.ord.to_u8
+            p = skip_json_value(ptr, p, limit)
+            return -1 if p < 0
+            p = skip_ws(ptr, p, limit)
+            return -1 if p >= limit || ptr[p] != ':'.ord.to_u8
+            p = skip_ws(ptr, p + 1, limit)
+            p = skip_json_value(ptr, p, limit)
+            return -1 if p < 0
+            p = skip_ws(ptr, p, limit)
+            return -1 if p >= limit
+            if ptr[p] == ','.ord.to_u8
+              p = skip_ws(ptr, p + 1, limit)
+            elsif ptr[p] == '}'.ord.to_u8
+              return p + 1
+            else
+              return -1
+            end
+          end
+        when '['.ord.to_u8
+          p = skip_ws(ptr, pos + 1, limit)
+          return p + 1 if p < limit && ptr[p] == ']'.ord.to_u8
+          loop do
+            p = skip_json_value(ptr, p, limit)
+            return -1 if p < 0
+            p = skip_ws(ptr, p, limit)
+            return -1 if p >= limit
+            if ptr[p] == ','.ord.to_u8
+              p = skip_ws(ptr, p + 1, limit)
+            elsif ptr[p] == ']'.ord.to_u8
+              return p + 1
+            else
+              return -1
+            end
+          end
+        when 't'.ord.to_u8
+          _, np = parse_bool(ptr, pos, limit)
+          np
+        when 'f'.ord.to_u8
+          _, np = parse_bool(ptr, pos, limit)
+          np
+        when 'n'.ord.to_u8
+          parse_null(ptr, pos, limit)
+        else
+          _, np = parse_f64(ptr, pos, limit)
+          np
+        end
+      end
+
+      private def try_decode(
+        bytes : Bytes,
+        schema : Columnar::Schema,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch?
+        return nil unless supported_schema?(schema)
+        ptr = bytes.to_unsafe
+        limit = bytes.size
+        pos = skip_ws(ptr, 0, limit)
+        if pos >= limit
+          return NdjsonCodec.parse_lines([] of String, schema, pool)
+        end
+        return nil unless ptr[pos] == '{'.ord.to_u8
+
+        # Check quickly if there is a newline (multi-row NDJSON vs single-row JSON)
+        has_nl = !LibC.memchr((ptr + pos).as(Void*), '\n'.ord, (limit - pos).to_u64).null?
+        if !has_nl
+          try_decode_single(ptr, pos, limit, schema, pool)
+        else
+          try_decode_multi(ptr, pos, limit, schema, pool)
+        end
+      end
+
+      # Ultra-fast zero-builder path for single-object NATS messages (zero String/Hash/Builder allocations!).
+      private def try_decode_single(
+        ptr : Pointer(UInt8),
+        start_pos : Int32,
+        limit : Int32,
+        schema : Columnar::Schema,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch?
+        ncols = schema.size
+        plans = uninitialized StaticArray(FieldPlan, 64)
+        ncols.times { |i| plans[i] = FieldPlan.new(schema[i]) }
+        plans_ptr = plans.to_unsafe
+
+        # Stack-allocated value slots for 1 row (zero heap allocations during parse!)
+        i64_vals = uninitialized StaticArray(Int64, 64)
+        u64_vals = uninitialized StaticArray(UInt64, 64)
+        f64_vals = uninitialized StaticArray(Float64, 64)
+        bool_vals = uninitialized StaticArray(Bool, 64)
+        str_ptrs = uninitialized StaticArray(Pointer(UInt8), 64)
+        str_lens = uninitialized StaticArray(Int32, 64)
+
+        seen_mask = 0_u64
+        null_mask = 0_u64
+
+        p = skip_ws(ptr, start_pos + 1, limit)
+        expected = 0
+        unless p < limit && ptr[p] == '}'.ord.to_u8
+          loop do
+            return nil if p >= limit || ptr[p] != '"'.ord.to_u8
+            kptr, klen, p = parse_unescaped_string(ptr, p, limit)
+            return nil if p < 0
+            p = skip_ws(ptr, p, limit)
+            return nil if p >= limit || ptr[p] != ':'.ord.to_u8
+            p = skip_ws(ptr, p + 1, limit)
+            return nil if p >= limit
+
+            ci = match_field(plans_ptr, ncols, expected, kptr, klen)
+            if ci >= 0
+              bit = 1_u64 << ci
+              return nil if (seen_mask & bit) != 0_u64 # duplicate key -> fallback
+              seen_mask |= bit
+              expected = ci + 1
+
+              if ptr[p] == 'n'.ord.to_u8
+                np = parse_null(ptr, p, limit)
+                return nil if np < 0
+                null_mask |= bit
+                p = np
+              else
+                case plans_ptr[ci].kind
+                when .int8?, .int16?, .int32?, .int64?
+                  v, np = parse_i64(ptr, p, limit)
+                  return nil if np < 0
+                  case plans_ptr[ci].kind
+                  when .int8?  then return nil if v < Int8::MIN || v > Int8::MAX
+                  when .int16? then return nil if v < Int16::MIN || v > Int16::MAX
+                  when .int32? then return nil if v < Int32::MIN || v > Int32::MAX
+                  end
+                  i64_vals[ci] = v
+                  p = np
+                when .uint8?, .uint16?, .uint32?, .uint64?
+                  v, np = parse_u64(ptr, p, limit)
+                  return nil if np < 0
+                  case plans_ptr[ci].kind
+                  when .uint8?  then return nil if v > UInt8::MAX
+                  when .uint16? then return nil if v > UInt16::MAX
+                  when .uint32? then return nil if v > UInt32::MAX
+                  end
+                  u64_vals[ci] = v
+                  p = np
+                when .float32?, .float64?
+                  v, np = parse_f64(ptr, p, limit)
+                  return nil if np < 0
+                  f64_vals[ci] = v
+                  p = np
+                when .boolean?
+                  v, np = parse_bool(ptr, p, limit)
+                  return nil if np < 0
+                  bool_vals[ci] = v
+                  p = np
+                when .utf8_view?
+                  return nil if ptr[p] != '"'.ord.to_u8
+                  vptr, vlen, np = parse_unescaped_string(ptr, p, limit)
+                  return nil if np < 0
+                  str_ptrs[ci] = vptr
+                  str_lens[ci] = vlen
+                  p = np
+                else
+                  return nil
+                end
+              end
+            else
+              p = skip_json_value(ptr, p, limit)
+              return nil if p < 0
+            end
+
+            p = skip_ws(ptr, p, limit)
+            return nil if p >= limit
+            if ptr[p] == ','.ord.to_u8
+              p = skip_ws(ptr, p + 1, limit)
+            elsif ptr[p] == '}'.ord.to_u8
+              break
+            else
+              return nil
+            end
+          end
+        end
+
+        p = skip_ws(ptr, p + 1, limit)
+        return nil if p != limit # trailing tokens -> fallback
+
+        # Pack ALL columns of this 1-row batch into ONE single off-GC AlignedBuffer slab!
+        # This cuts MemoryPool locks, RawAllocations, and GC finalizer churn by N_cols (e.g. 4x).
+        total_bytes = 0
+        ncols.times do |ci|
+          bit = 1_u64 << ci
+          is_null = (seen_mask & bit) == 0_u64 || (null_mask & bit) != 0_u64
+          fp = plans_ptr[ci]
+          case fp.kind
+          when .utf8_view?
+            total_bytes += 16 # StringView (16 bytes, 8-byte aligned)
+            if !is_null && str_lens[ci] > Columnar::StringView::INLINE_MAX_LEN
+              total_bytes += (str_lens[ci] + 7) & ~7
+            end
+          else
+            total_bytes += 8 # 8-byte aligned slot for primitive or boolean bitmap word
+          end
+          total_bytes += 8 if is_null # 1-word validity bitmap if null
+        end
+
+        slab = Columnar::AlignedBuffer.allocate(total_bytes, pool: pool, zero: true)
+        base_ptr = slab.data_ptr
+        cols = Array(Columnar::ColumnArray).new(ncols)
+        off = 0
+        begin
+          ncols.times do |ci|
+            bit = 1_u64 << ci
+            is_null = (seen_mask & bit) == 0_u64 || (null_mask & bit) != 0_u64
+            fp = plans_ptr[ci]
+            dt = fp.data_type
+            valid : Columnar::ValidityBitmap? = nil
+            if is_null
+              # Slab is zero-initialized, so bit 0 is already 0 (null)!
+              valid = Columnar::ValidityBitmap.new(slab.slice(off, 8), 0, 1, 1)
+              off += 8
+            end
+
+            case fp.kind
+            when .int8?
+              (base_ptr + off).as(Pointer(Int8))[0] = is_null ? 0_i8 : i64_vals[ci].to_i8!
+              cols << Columnar::Int8Array.new(slab.slice(off, 1), 1, valid, dt)
+              off += 8
+            when .int16?
+              (base_ptr + off).as(Pointer(Int16))[0] = is_null ? 0_i16 : i64_vals[ci].to_i16!
+              cols << Columnar::Int16Array.new(slab.slice(off, 2), 1, valid, dt)
+              off += 8
+            when .int32?
+              (base_ptr + off).as(Pointer(Int32))[0] = is_null ? 0_i32 : i64_vals[ci].to_i32!
+              cols << Columnar::Int32Array.new(slab.slice(off, 4), 1, valid, dt)
+              off += 8
+            when .int64?
+              (base_ptr + off).as(Pointer(Int64))[0] = is_null ? 0_i64 : i64_vals[ci]
+              cols << Columnar::Int64Array.new(slab.slice(off, 8), 1, valid, dt)
+              off += 8
+            when .uint8?
+              (base_ptr + off).as(Pointer(UInt8))[0] = is_null ? 0_u8 : u64_vals[ci].to_u8!
+              cols << Columnar::UInt8Array.new(slab.slice(off, 1), 1, valid, dt)
+              off += 8
+            when .uint16?
+              (base_ptr + off).as(Pointer(UInt16))[0] = is_null ? 0_u16 : u64_vals[ci].to_u16!
+              cols << Columnar::UInt16Array.new(slab.slice(off, 2), 1, valid, dt)
+              off += 8
+            when .uint32?
+              (base_ptr + off).as(Pointer(UInt32))[0] = is_null ? 0_u32 : u64_vals[ci].to_u32!
+              cols << Columnar::UInt32Array.new(slab.slice(off, 4), 1, valid, dt)
+              off += 8
+            when .uint64?
+              (base_ptr + off).as(Pointer(UInt64))[0] = is_null ? 0_u64 : u64_vals[ci]
+              cols << Columnar::UInt64Array.new(slab.slice(off, 8), 1, valid, dt)
+              off += 8
+            when .float32?
+              (base_ptr + off).as(Pointer(Float32))[0] = is_null ? 0.0_f32 : f64_vals[ci].to_f32
+              cols << Columnar::Float32Array.new(slab.slice(off, 4), 1, valid, dt)
+              off += 8
+            when .float64?
+              (base_ptr + off).as(Pointer(Float64))[0] = is_null ? 0.0_f64 : f64_vals[ci]
+              cols << Columnar::Float64Array.new(slab.slice(off, 8), 1, valid, dt)
+              off += 8
+            when .boolean?
+              base_ptr[off] = 1_u8 if !is_null && bool_vals[ci]
+              cols << Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(slab.slice(off, 8), 0, 1), valid, 1)
+              off += 8
+            when .utf8_view?
+              views_slice = slab.slice(off, 16)
+              views_ptr = (base_ptr + off).as(Pointer(Columnar::StringView))
+              off += 16
+              data_bufs = [] of Columnar::AlignedBuffer
+              if is_null
+                views_ptr[0] = Columnar::StringView.new
+              else
+                slen = str_lens[ci]
+                sptr = str_ptrs[ci]
+                if slen <= Columnar::StringView::INLINE_MAX_LEN
+                  views_ptr[0] = Columnar::StringView.make_inline(sptr, slen)
+                else
+                  Columnar::AlignedLibC.memcpy((base_ptr + off).as(Void*), sptr.as(Void*), slen.to_u64)
+                  data_bufs << slab.slice(off, slen)
+                  views_ptr[0] = Columnar::StringView.make_outline(sptr, slen, 0, 0)
+                  off += (slen + 7) & ~7
+                end
+              end
+              cols << Columnar::Utf8ViewArray.new(views_slice, data_bufs, 1, valid)
+            else
+              valid.try(&.release)
+              cols.each(&.release)
+              return nil
+            end
+          end
+          Columnar::RecordBatch.new(schema, cols, 1, nil)
+        rescue ex
+          cols.each(&.release)
+          raise ex
+        ensure
+          slab.release
+        end
+      end
+
+      # Lightweight growable column writer for multi-row NDJSON streaming decode.
+      private class FastBoolBuilder
+        getter length : Int32 = 0
+        @bits : Columnar::AlignedBuffer
+        @cap_bits : Int32
+        @validity : Columnar::ValidityBitmapBuilder
+        @pool : Columnar::MemoryPool
+
+        def initialize(initial_cap : Int32, @pool : Columnar::MemoryPool)
+          words = Columnar::ValidityBitmap.words_for_bits(Math.max(64, initial_cap))
+          @bits = Columnar::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
+          @cap_bits = words * 64
+          @validity = Columnar::ValidityBitmapBuilder.new(initial_cap, pool: @pool)
+        end
+
+        @[AlwaysInline]
+        def append(v : Bool) : Nil
+          grow if @length >= @cap_bits
+          @bits.data_ptr[@length >> 3] |= (1_u8 << (@length & 7)) if v
+          @validity.append(true)
+          @length += 1
+        end
+
+        @[AlwaysInline]
+        def append_null : Nil
+          grow if @length >= @cap_bits
+          @validity.append(false)
+          @length += 1
+        end
+
+        def finish : Columnar::BooleanArray
+          len = @length
+          @length = 0
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(@bits, 0, len), @validity.finish, len)
+        end
+
+        def release : Nil
+          @bits.release
+          @validity.release
+        end
+
+        private def grow : Nil
+          new_words = Columnar::ValidityBitmap.words_for_bits(@cap_bits * 2)
+          new_buf = Columnar::AlignedBuffer.allocate(new_words * 8, pool: @pool, zero: true)
+          old_bytes = Columnar::ValidityBitmap.bytes_for_bits(@length)
+          Columnar::AlignedLibC.memcpy(new_buf.data_ptr.as(Void*), @bits.data_ptr.as(Void*), old_bytes.to_u64) if old_bytes > 0
+          @bits.release
+          @bits = new_buf
+          @cap_bits = new_words * 64
+        end
+      end
+
+      private alias FastColBuilder = Columnar::PrimitiveArrayBuilder(Int8) |
+                                     Columnar::PrimitiveArrayBuilder(Int16) |
+                                     Columnar::PrimitiveArrayBuilder(Int32) |
+                                     Columnar::PrimitiveArrayBuilder(Int64) |
+                                     Columnar::PrimitiveArrayBuilder(UInt8) |
+                                     Columnar::PrimitiveArrayBuilder(UInt16) |
+                                     Columnar::PrimitiveArrayBuilder(UInt32) |
+                                     Columnar::PrimitiveArrayBuilder(UInt64) |
+                                     Columnar::PrimitiveArrayBuilder(Float32) |
+                                     Columnar::PrimitiveArrayBuilder(Float64) |
+                                     FastBoolBuilder |
+                                     Columnar::Utf8ViewArrayBuilder
+
+      private def try_decode_multi(
+        ptr : Pointer(UInt8),
+        start_pos : Int32,
+        limit : Int32,
+        schema : Columnar::Schema,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch?
+        # Estimate row count by counting '\n' bytes in a tight loop
+        nl_count = 0
+        scan = start_pos
+        while scan < limit
+          nl_count += 1 if ptr[scan] == '\n'.ord.to_u8
+          scan += 1
+        end
+        est_rows = Math.max(16, nl_count + 1)
+
+        ncols = schema.size
+        plans = uninitialized StaticArray(FieldPlan, 64)
+        ncols.times { |i| plans[i] = FieldPlan.new(schema[i]) }
+        plans_ptr = plans.to_unsafe
+
+        builders = Array(FastColBuilder).new(ncols)
+        begin
+          ncols.times do |ci|
+            dt = plans_ptr[ci].data_type
+            b : FastColBuilder = case dt.kind
+                                 when .int8?      then Columnar::PrimitiveArrayBuilder(Int8).new(est_rows, pool: pool, data_type: dt)
+                                 when .int16?     then Columnar::PrimitiveArrayBuilder(Int16).new(est_rows, pool: pool, data_type: dt)
+                                 when .int32?     then Columnar::PrimitiveArrayBuilder(Int32).new(est_rows, pool: pool, data_type: dt)
+                                 when .int64?     then Columnar::PrimitiveArrayBuilder(Int64).new(est_rows, pool: pool, data_type: dt)
+                                 when .uint8?     then Columnar::PrimitiveArrayBuilder(UInt8).new(est_rows, pool: pool, data_type: dt)
+                                 when .uint16?    then Columnar::PrimitiveArrayBuilder(UInt16).new(est_rows, pool: pool, data_type: dt)
+                                 when .uint32?    then Columnar::PrimitiveArrayBuilder(UInt32).new(est_rows, pool: pool, data_type: dt)
+                                 when .uint64?    then Columnar::PrimitiveArrayBuilder(UInt64).new(est_rows, pool: pool, data_type: dt)
+                                 when .float32?   then Columnar::PrimitiveArrayBuilder(Float32).new(est_rows, pool: pool, data_type: dt)
+                                 when .float64?   then Columnar::PrimitiveArrayBuilder(Float64).new(est_rows, pool: pool, data_type: dt)
+                                 when .boolean?   then FastBoolBuilder.new(est_rows, pool)
+                                 when .utf8_view? then Columnar::Utf8ViewArrayBuilder.new(est_rows, pool: pool)
+                                 else
+                                   builders.each(&.release)
+                                   return nil
+                                 end
+            builders << b
+          end
+
+          b_ptr = builders.to_unsafe
+          p = start_pos
+          row_count = 0
+          all_mask = ncols == 64 ? UInt64::MAX : ((1_u64 << ncols) - 1_u64)
+
+          while p < limit
+            p = skip_ws(ptr, p, limit)
+            break if p >= limit
+            if ptr[p] != '{'.ord.to_u8
+              builders.each(&.release)
+              return nil
+            end
+
+            p = skip_ws(ptr, p + 1, limit)
+            seen_mask = 0_u64
+            expected = 0
+
+            unless p < limit && ptr[p] == '}'.ord.to_u8
+              loop do
+                if p >= limit || ptr[p] != '"'.ord.to_u8
+                  builders.each(&.release)
+                  return nil
+                end
+                kptr, klen, p = parse_unescaped_string(ptr, p, limit)
+                if p < 0
+                  builders.each(&.release)
+                  return nil
+                end
+                p = skip_ws(ptr, p, limit)
+                if p >= limit || ptr[p] != ':'.ord.to_u8
+                  builders.each(&.release)
+                  return nil
+                end
+                p = skip_ws(ptr, p + 1, limit)
+                if p >= limit
+                  builders.each(&.release)
+                  return nil
+                end
+
+                ci = match_field(plans_ptr, ncols, expected, kptr, klen)
+                if ci >= 0
+                  bit = 1_u64 << ci
+                  if (seen_mask & bit) != 0_u64
+                    builders.each(&.release)
+                    return nil
+                  end
+                  seen_mask |= bit
+                  expected = ci + 1
+                  b = b_ptr[ci]
+
+                  if ptr[p] == 'n'.ord.to_u8
+                    np = parse_null(ptr, p, limit)
+                    if np < 0
+                      builders.each(&.release)
+                      return nil
+                    end
+                    b.append_null
+                    p = np
+                  else
+                    case b
+                    when Columnar::PrimitiveArrayBuilder(Int64)
+                      v, np = parse_i64(ptr, p, limit)
+                      if np < 0
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(Float64)
+                      v, np = parse_f64(ptr, p, limit)
+                      if np < 0
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v)
+                      p = np
+                    when Columnar::Utf8ViewArrayBuilder
+                      if ptr[p] != '"'.ord.to_u8
+                        builders.each(&.release)
+                        return nil
+                      end
+                      vptr, vlen, np = parse_unescaped_string(ptr, p, limit)
+                      if np < 0
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append_bytes(Bytes.new(vptr, vlen))
+                      p = np
+                    when FastBoolBuilder
+                      v, np = parse_bool(ptr, p, limit)
+                      if np < 0
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(Int32)
+                      v, np = parse_i64(ptr, p, limit)
+                      if np < 0 || v < Int32::MIN || v > Int32::MAX
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_i32!)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(Int16)
+                      v, np = parse_i64(ptr, p, limit)
+                      if np < 0 || v < Int16::MIN || v > Int16::MAX
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_i16!)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(Int8)
+                      v, np = parse_i64(ptr, p, limit)
+                      if np < 0 || v < Int8::MIN || v > Int8::MAX
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_i8!)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(UInt64)
+                      v, np = parse_u64(ptr, p, limit)
+                      if np < 0
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(UInt32)
+                      v, np = parse_u64(ptr, p, limit)
+                      if np < 0 || v > UInt32::MAX
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_u32!)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(UInt16)
+                      v, np = parse_u64(ptr, p, limit)
+                      if np < 0 || v > UInt16::MAX
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_u16!)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(UInt8)
+                      v, np = parse_u64(ptr, p, limit)
+                      if np < 0 || v > UInt8::MAX
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_u8!)
+                      p = np
+                    when Columnar::PrimitiveArrayBuilder(Float32)
+                      v, np = parse_f64(ptr, p, limit)
+                      if np < 0
+                        builders.each(&.release)
+                        return nil
+                      end
+                      b.append(v.to_f32)
+                      p = np
+                    end
+                  end
+                else
+                  p = skip_json_value(ptr, p, limit)
+                  if p < 0
+                    builders.each(&.release)
+                    return nil
+                  end
+                end
+
+                p = skip_ws(ptr, p, limit)
+                if p >= limit
+                  builders.each(&.release)
+                  return nil
+                end
+                if ptr[p] == ','.ord.to_u8
+                  p = skip_ws(ptr, p + 1, limit)
+                elsif ptr[p] == '}'.ord.to_u8
+                  break
+                else
+                  builders.each(&.release)
+                  return nil
+                end
+              end
+            end
+
+            p += 1 # consume '}'
+
+            # Append nulls for any columns missing in this row
+            missing = all_mask & ~seen_mask
+            while missing != 0_u64
+              ci = missing.trailing_zeros_count
+              b_ptr[ci].append_null
+              missing &= missing - 1_u64
+            end
+
+            row_count += 1
+          end
+
+          cols = Array(Columnar::ColumnArray).new(ncols)
+          begin
+            ncols.times do |ci|
+              cols << b_ptr[ci].finish.as(Columnar::ColumnArray)
+            end
+            builders.clear
+            Columnar::RecordBatch.new(schema, cols, row_count, nil)
+          rescue ex
+            cols.each(&.release)
+            raise ex
+          end
+        rescue ex
+          builders.each(&.release)
+          raise ex
+        end
+      end
+    end
+
     # Lightweight adapter for decoding `NATS::Message` / `NATS::JetStream::Message`
     # payloads into off-GC `RecordBatch`es and bridging subscription callbacks to
     # Querious `StreamSender`s.
@@ -20,7 +932,11 @@ module Querious
         format : PayloadFormat = PayloadFormat::Json,
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
       ) : Columnar::RecordBatch
-        PayloadDecoder.decode(msg.data_string, schema, format, pool)
+        if format.json?
+          FastNatsJsonDecoder.decode(msg.data_string, schema, pool)
+        else
+          PayloadDecoder.decode(msg.data_string, schema, format, pool)
+        end
       end
 
       def decode(
@@ -29,7 +945,11 @@ module Querious
         format : PayloadFormat = PayloadFormat::Json,
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
       ) : Columnar::RecordBatch
-        PayloadDecoder.decode(msg.data_string, schema, format, pool)
+        if format.json?
+          FastNatsJsonDecoder.decode(msg.data_string, schema, pool)
+        else
+          PayloadDecoder.decode(msg.data_string, schema, format, pool)
+        end
       end
 
       def decode_payload(
@@ -38,8 +958,16 @@ module Querious
         format : PayloadFormat = PayloadFormat::Json,
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
       ) : Columnar::RecordBatch
-        str = payload.is_a?(String) ? payload : String.new(payload)
-        PayloadDecoder.decode(str, schema, format, pool)
+        if format.json?
+          if payload.is_a?(String)
+            FastNatsJsonDecoder.decode(payload, schema, pool)
+          else
+            FastNatsJsonDecoder.decode_bytes(payload, schema, pool)
+          end
+        else
+          str = payload.is_a?(String) ? payload : String.new(payload)
+          PayloadDecoder.decode(str, schema, format, pool)
+        end
       end
 
       # Builds a callback bridging `NATS::Message` delivery directly into a
@@ -315,7 +1243,11 @@ module Querious
               return
             end
 
-            batch = PayloadDecoder.decode(payload, @schema, format, pool)
+            batch = if format.json?
+                      FastNatsJsonDecoder.decode(payload, @schema, pool)
+                    else
+                      PayloadDecoder.decode(payload, @schema, format, pool)
+                    end
             if batch.empty?
               batch.release
               on_accepted.call
