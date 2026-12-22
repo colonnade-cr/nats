@@ -189,26 +189,26 @@ private class MockNatsServer
 end
 
 describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAdapter, NatsSourceTable, NatsSink)" do
-  tick_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("seq", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("symbol", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: false),
+  tick_schema = Arrow::Schema.new([
+    Arrow::Field.new("seq", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("symbol", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
   ])
 
-  full_types_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("i8", Querious::Columnar::DataType.int8, nullable: true),
-    Querious::Columnar::Field.new("i16", Querious::Columnar::DataType.int16, nullable: true),
-    Querious::Columnar::Field.new("i32", Querious::Columnar::DataType.int32, nullable: true),
-    Querious::Columnar::Field.new("i64", Querious::Columnar::DataType.int64, nullable: true),
-    Querious::Columnar::Field.new("u8", Querious::Columnar::DataType.uint8, nullable: true),
-    Querious::Columnar::Field.new("u16", Querious::Columnar::DataType.uint16, nullable: true),
-    Querious::Columnar::Field.new("u32", Querious::Columnar::DataType.uint32, nullable: true),
-    Querious::Columnar::Field.new("u64", Querious::Columnar::DataType.uint64, nullable: true),
-    Querious::Columnar::Field.new("f32", Querious::Columnar::DataType.float32, nullable: true),
-    Querious::Columnar::Field.new("f64", Querious::Columnar::DataType.float64, nullable: true),
-    Querious::Columnar::Field.new("flag", Querious::Columnar::DataType.boolean, nullable: true),
-    Querious::Columnar::Field.new("short_s", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("long_s", Querious::Columnar::DataType.utf8_view, nullable: true),
+  full_types_schema = Arrow::Schema.new([
+    Arrow::Field.new("i8", Arrow::DataType.int8, nullable: true),
+    Arrow::Field.new("i16", Arrow::DataType.int16, nullable: true),
+    Arrow::Field.new("i32", Arrow::DataType.int32, nullable: true),
+    Arrow::Field.new("i64", Arrow::DataType.int64, nullable: true),
+    Arrow::Field.new("u8", Arrow::DataType.uint8, nullable: true),
+    Arrow::Field.new("u16", Arrow::DataType.uint16, nullable: true),
+    Arrow::Field.new("u32", Arrow::DataType.uint32, nullable: true),
+    Arrow::Field.new("u64", Arrow::DataType.uint64, nullable: true),
+    Arrow::Field.new("f32", Arrow::DataType.float32, nullable: true),
+    Arrow::Field.new("f64", Arrow::DataType.float64, nullable: true),
+    Arrow::Field.new("flag", Arrow::DataType.boolean, nullable: true),
+    Arrow::Field.new("short_s", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("long_s", Arrow::DataType.utf8_view, nullable: true),
   ])
 
   it "streams end-to-end through real jgaskins/nats NATS::Client with NatsSink and NatsSourceTable" do
@@ -223,9 +223,9 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         adapted = Querious::Connectors::NatsMessageAdapter.decode(sample_msg, tick_schema, pool: pool)
         begin
           adapted.row_count.should eq(1)
-          adapted["seq"].as(Querious::Columnar::Int64Array)[0].should eq(42_i64)
-          adapted["symbol"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("SOL")
-          adapted["price"].as(Querious::Columnar::Float64Array)[0].should eq(150.5)
+          adapted["seq"].as(Arrow::Int64Array)[0].should eq(42_i64)
+          adapted["symbol"].as(Arrow::Utf8ViewArray)[0].should eq("SOL")
+          adapted["price"].as(Arrow::Float64Array)[0].should eq(150.5)
         ensure
           adapted.release
         end
@@ -271,8 +271,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         prices = [] of Float64
         begin
           batches.each do |b|
-            s_col = b["seq"].as(Querious::Columnar::Int64Array)
-            p_col = b["price"].as(Querious::Columnar::Float64Array)
+            s_col = b["seq"].as(Arrow::Int64Array)
+            p_col = b["price"].as(Arrow::Float64Array)
             b.row_count.times do |i|
               seqs << s_col[i].not_nil!
               prices << p_col[i].not_nil!
@@ -287,9 +287,9 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         prices.should eq([60000.0, 61000.0, 62000.0])
 
         # Also verify Debezium CDC mode over NATS feeding EMIT CHANGES + MaterializedView with clean #close!
-        cdc_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+        cdc_schema = Arrow::Schema.new([
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
         cdc_nats = Querious::Connectors::NatsSourceTable.new(
           sub_client,
@@ -312,7 +312,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
           # 1st batch: +I (eu, 100.0); 2nd batch: -U (eu, 100.0), +U (eu, 175.0)
           2.times do
             msg = cdc_stream.next_message
-            if msg.is_a?(Querious::Columnar::RecordBatch)
+            if msg.is_a?(Arrow::RecordBatch)
               begin
                 mv.apply_batch(msg)
               ensure
@@ -382,7 +382,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         seqs = [] of Int64
         begin
           got.each do |b|
-            c = b["seq"].as(Querious::Columnar::Int64Array)
+            c = b["seq"].as(Arrow::Int64Array)
             b.row_count.times { |i| seqs << c[i].not_nil! }
           end
         ensure
@@ -437,19 +437,19 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       batch = Querious::Connectors::FastNatsJsonDecoder.decode(payload, full_types_schema, pool)
       begin
         batch.row_count.should eq(1)
-        batch["i8"].as(Querious::Columnar::Int8Array)[0].should eq(-12_i8)
-        batch["i16"].as(Querious::Columnar::Int16Array)[0].should eq(-300_i16)
-        batch["i32"].as(Querious::Columnar::Int32Array)[0].should eq(-70000_i32)
-        batch["i64"].as(Querious::Columnar::Int64Array)[0].should eq(-9_000_000_000_i64)
-        batch["u8"].as(Querious::Columnar::UInt8Array)[0].should eq(250_u8)
-        batch["u16"].as(Querious::Columnar::UInt16Array)[0].should eq(60000_u16)
-        batch["u32"].as(Querious::Columnar::UInt32Array)[0].should eq(4_000_000_000_u32)
-        batch["u64"].as(Querious::Columnar::UInt64Array)[0].should eq(18_000_000_000_000_000_000_u64)
-        batch["f32"].as(Querious::Columnar::Float32Array)[0].should eq(1.5_f32)
-        batch["f64"].as(Querious::Columnar::Float64Array)[0].should eq(-325.0)
-        batch["flag"].as(Querious::Columnar::BooleanArray)[0].should eq(true)
-        batch["short_s"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("tiny")
-        batch["long_s"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("this-is-an-outline-utf8-string-over-12-bytes")
+        batch["i8"].as(Arrow::Int8Array)[0].should eq(-12_i8)
+        batch["i16"].as(Arrow::Int16Array)[0].should eq(-300_i16)
+        batch["i32"].as(Arrow::Int32Array)[0].should eq(-70000_i32)
+        batch["i64"].as(Arrow::Int64Array)[0].should eq(-9_000_000_000_i64)
+        batch["u8"].as(Arrow::UInt8Array)[0].should eq(250_u8)
+        batch["u16"].as(Arrow::UInt16Array)[0].should eq(60000_u16)
+        batch["u32"].as(Arrow::UInt32Array)[0].should eq(4_000_000_000_u32)
+        batch["u64"].as(Arrow::UInt64Array)[0].should eq(18_000_000_000_000_000_000_u64)
+        batch["f32"].as(Arrow::Float32Array)[0].should eq(1.5_f32)
+        batch["f64"].as(Arrow::Float64Array)[0].should eq(-325.0)
+        batch["flag"].as(Arrow::BooleanArray)[0].should eq(true)
+        batch["short_s"].as(Arrow::Utf8ViewArray)[0].should eq("tiny")
+        batch["long_s"].as(Arrow::Utf8ViewArray)[0].should eq("this-is-an-outline-utf8-string-over-12-bytes")
       ensure
         batch.release
       end
@@ -464,7 +464,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         partial.row_count.should eq(1)
         partial["i8"].null?(0).should be_true
         partial["i64"].null?(0).should be_true
-        partial["flag"].as(Querious::Columnar::BooleanArray)[0].should eq(false)
+        partial["flag"].as(Arrow::BooleanArray)[0].should eq(false)
         partial["short_s"].null?(0).should be_true
         partial["long_s"].null?(0).should be_true
       ensure
@@ -496,23 +496,23 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         batch.row_count.should eq(80)
         batch["i8"].null?(0).should be_true
         batch["flag"].null?(0).should be_true
-        batch["short_s"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("row-0")
+        batch["short_s"].as(Arrow::Utf8ViewArray)[0].should eq("row-0")
         batch["long_s"].null?(0).should be_true
 
         # Check row 79 (past 64-bit FastBoolBuilder word boundary)
-        batch["i8"].as(Querious::Columnar::Int8Array)[79].should eq(29_i8)
-        batch["i16"].as(Querious::Columnar::Int16Array)[79].should eq(790_i16)
-        batch["i32"].as(Querious::Columnar::Int32Array)[79].should eq(79_000_i32)
-        batch["i64"].as(Querious::Columnar::Int64Array)[79].should eq(7_900_000_i64)
-        batch["u8"].as(Querious::Columnar::UInt8Array)[79].should eq(79_u8)
-        batch["u16"].as(Querious::Columnar::UInt16Array)[79].should eq(1580_u16)
-        batch["u32"].as(Querious::Columnar::UInt32Array)[79].should eq(158_000_u32)
-        batch["u64"].as(Querious::Columnar::UInt64Array)[79].should eq(15_800_000_u64)
-        batch["f32"].as(Querious::Columnar::Float32Array)[79].should eq(79.25_f32)
-        batch["f64"].as(Querious::Columnar::Float64Array)[79].should eq(118.5)
-        batch["flag"].as(Querious::Columnar::BooleanArray)[79].should eq(false)
-        batch["flag"].as(Querious::Columnar::BooleanArray)[78].should eq(true)
-        batch["long_s"].as(Querious::Columnar::Utf8ViewArray)[79].should eq("long-outline-value-number-79")
+        batch["i8"].as(Arrow::Int8Array)[79].should eq(29_i8)
+        batch["i16"].as(Arrow::Int16Array)[79].should eq(790_i16)
+        batch["i32"].as(Arrow::Int32Array)[79].should eq(79_000_i32)
+        batch["i64"].as(Arrow::Int64Array)[79].should eq(7_900_000_i64)
+        batch["u8"].as(Arrow::UInt8Array)[79].should eq(79_u8)
+        batch["u16"].as(Arrow::UInt16Array)[79].should eq(1580_u16)
+        batch["u32"].as(Arrow::UInt32Array)[79].should eq(158_000_u32)
+        batch["u64"].as(Arrow::UInt64Array)[79].should eq(15_800_000_u64)
+        batch["f32"].as(Arrow::Float32Array)[79].should eq(79.25_f32)
+        batch["f64"].as(Arrow::Float64Array)[79].should eq(118.5)
+        batch["flag"].as(Arrow::BooleanArray)[79].should eq(false)
+        batch["flag"].as(Arrow::BooleanArray)[78].should eq(true)
+        batch["long_s"].as(Arrow::Utf8ViewArray)[79].should eq("long-outline-value-number-79")
       ensure
         batch.release
       end
@@ -529,8 +529,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       )
       begin
         escaped.row_count.should eq(1)
-        escaped["seq"].as(Querious::Columnar::Int64Array)[0].should eq(7_i64)
-        escaped["symbol"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("A\n\"B\"!")
+        escaped["seq"].as(Arrow::Int64Array)[0].should eq(7_i64)
+        escaped["symbol"].as(Arrow::Utf8ViewArray)[0].should eq("A\n\"B\"!")
       ensure
         escaped.release
       end
@@ -543,7 +543,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       )
       begin
         dup.row_count.should eq(1)
-        dup["seq"].as(Querious::Columnar::Int64Array)[0].should eq(9_i64)
+        dup["seq"].as(Arrow::Int64Array)[0].should eq(9_i64)
       ensure
         dup.release
       end
@@ -558,13 +558,13 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       end
 
       # Schema with Date32 falls back cleanly
-      date_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("d", Querious::Columnar::DataType.date32, nullable: false),
+      date_schema = Arrow::Schema.new([
+        Arrow::Field.new("d", Arrow::DataType.date32, nullable: false),
       ])
       db = Querious::Connectors::FastNatsJsonDecoder.decode(%({"d":20000}), date_schema, pool)
       begin
         db.row_count.should eq(1)
-        db["d"].as(Querious::Columnar::Int32Array)[0].should eq(20000_i32)
+        db["d"].as(Arrow::Int32Array)[0].should eq(20000_i32)
       ensure
         db.release
       end
@@ -583,8 +583,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       js_batch = Querious::Connectors::NatsMessageAdapter.decode(js_msg, tick_schema, pool: pool)
       begin
         js_batch.row_count.should eq(1)
-        js_batch["seq"].as(Querious::Columnar::Int64Array)[0].should eq(55_i64)
-        js_batch["symbol"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("DOT")
+        js_batch["seq"].as(Arrow::Int64Array)[0].should eq(55_i64)
+        js_batch["symbol"].as(Arrow::Utf8ViewArray)[0].should eq("DOT")
       ensure
         js_batch.release
       end
@@ -607,10 +607,10 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         pool: pool,
       )
       begin
-        b_str["symbol"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("ADA")
-        b_bytes["symbol"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("XRP")
+        b_str["symbol"].as(Arrow::Utf8ViewArray)[0].should eq("ADA")
+        b_bytes["symbol"].as(Arrow::Utf8ViewArray)[0].should eq("XRP")
         cdc_bytes.row_count.should eq(1)
-        cdc_bytes["seq"].as(Querious::Columnar::Int64Array)[0].should eq(3_i64)
+        cdc_bytes["seq"].as(Arrow::Int64Array)[0].should eq(3_i64)
       ensure
         b_str.release
         b_bytes.release
@@ -630,10 +630,10 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       cb.call(NATS::Message.new("ticks.bridge", "   "))
       # Valid payload -> delivered on channel
       cb.call(NATS::Message.new("ticks.bridge", %({"seq":88,"symbol":"ATOM","price":8.25})))
-      received = ch.receive.as(Querious::Columnar::RecordBatch)
+      received = ch.receive.as(Arrow::RecordBatch)
       begin
         received.row_count.should eq(1)
-        received["seq"].as(Querious::Columnar::Int64Array)[0].should eq(88_i64)
+        received["seq"].as(Arrow::Int64Array)[0].should eq(88_i64)
       ensure
         received.release
       end
@@ -760,8 +760,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         batches = stream.collect_batches
         begin
           batches.size.should eq(1)
-          batches[0]["seq"].as(Querious::Columnar::Int64Array)[0].should eq(10_i64)
-          batches[0]["price"].as(Querious::Columnar::Float64Array)[0].should eq(5.5)
+          batches[0]["seq"].as(Arrow::Int64Array)[0].should eq(10_i64)
+          batches[0]["price"].as(Arrow::Float64Array)[0].should eq(5.5)
         ensure
           batches.each(&.release)
         end
@@ -803,8 +803,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         syms = [] of String
         begin
           batches.each do |b|
-            s_col = b["seq"].as(Querious::Columnar::Int64Array)
-            y_col = b["symbol"].as(Querious::Columnar::Utf8ViewArray)
+            s_col = b["seq"].as(Arrow::Int64Array)
+            y_col = b["symbol"].as(Arrow::Utf8ViewArray)
             b.row_count.times do |i|
               seqs << s_col[i].not_nil!
               syms << y_col[i].not_nil!
@@ -836,7 +836,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
           %({"seq":2,"symbol":"ETH","price":200.0}),
           %({"seq":3,"symbol":"BTC","price":300.0}),
         ], tick_schema, pool)
-        sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 2_u32], pool: pool)
+        sel = Arrow::SelectionVector.from_indices([0_u32, 2_u32], pool: pool)
         filtered_batch = raw_batch.with_selection(sel)
         sel.release
         raw_batch.release
@@ -854,7 +854,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         seqs = [] of Int64
         begin
           got.each do |b|
-            c = b["seq"].as(Querious::Columnar::Int64Array)
+            c = b["seq"].as(Arrow::Int64Array)
             b.row_count.times { |i| seqs << c[i].not_nil! }
           end
         ensure
@@ -938,7 +938,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         pub_client.flush
 
         # Consume only 1 batch, then immediately close the stream
-        first = stream.next_message.as(Querious::Columnar::RecordBatch)
+        first = stream.next_message.as(Arrow::RecordBatch)
         first.release
         stream.close
         # Subsequent reads return EndOfStream cleanly
@@ -975,7 +975,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         got = stream.collect_batches
         begin
           got.size.should eq(1)
-          got[0]["seq"].as(Querious::Columnar::Int64Array)[0].should eq(777_i64)
+          got[0]["seq"].as(Arrow::Int64Array)[0].should eq(777_i64)
         ensure
           got.each(&.release)
         end

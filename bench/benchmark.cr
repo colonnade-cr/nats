@@ -94,12 +94,12 @@ module NatsBench
     json_mode = ARGV.includes?("--json")
     results = [] of BenchResult
 
-    pool = Querious::Columnar::MemoryPool.new
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("seq", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("symbol", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: false),
-      Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: false),
+    pool = Arrow::MemoryPool.new
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("seq", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("symbol", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
+      Arrow::Field.new("active", Arrow::DataType.boolean, nullable: false),
     ])
 
     symbols = ["BTC", "ETH", "SOL", "AVAX"]

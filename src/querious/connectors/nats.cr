@@ -1,5 +1,6 @@
 require "nats"
 require "nats/jetstream"
+require "sync"
 require "querious-connectors"
 
 module Querious
@@ -9,7 +10,7 @@ module Querious
     # --------------------------------------------------------------------------
 
     # High-throughput zero-DOM streaming JSON / NDJSON decoder directly into
-    # off-GC `Columnar::RecordBatch`es, with 100% fallback parity to `PayloadDecoder`
+    # off-GC `Arrow::RecordBatch`es, with 100% fallback parity to `PayloadDecoder`
     # on edge cases (malformed JSON, escapes, coercions, duplicate keys, nested types).
     module FastNatsJsonDecoder
       extend self
@@ -23,10 +24,10 @@ module Querious
         getter name_ptr : Pointer(UInt8)
         getter name_len : Int32
         getter first_byte : UInt8
-        getter kind : Columnar::TypeKind
-        getter data_type : Columnar::DataType
+        getter kind : Arrow::TypeKind
+        getter data_type : Arrow::DataType
 
-        def initialize(field : Columnar::Field)
+        def initialize(field : Arrow::Field)
           @name_ptr = field.name.to_unsafe
           @name_len = field.name.bytesize
           @first_byte = @name_len > 0 ? @name_ptr[0] : 0_u8
@@ -37,9 +38,9 @@ module Querious
 
       def decode(
         payload : String,
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch
         bytes = payload.to_slice
         result = try_decode(bytes, schema, pool)
         return result if result
@@ -48,15 +49,15 @@ module Querious
 
       def decode_bytes(
         bytes : Bytes,
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch
         result = try_decode(bytes, schema, pool)
         return result if result
         PayloadDecoder.decode(String.new(bytes), schema, PayloadFormat::Json, pool)
       end
 
-      private def supported_schema?(schema : Columnar::Schema) : Bool
+      private def supported_schema?(schema : Arrow::Schema) : Bool
         return false if schema.size == 0 || schema.size > 64
         schema.fields.all? do |f|
           case f.data_type.kind
@@ -96,7 +97,7 @@ module Querious
         if expected < ncols
           fp = plans[expected]
           if fp.name_len == key_len && fp.first_byte == fb &&
-             (key_len == 1 || Columnar::AlignedLibC.memcmp(fp.name_ptr.as(Void*), key_ptr.as(Void*), key_len.to_u64) == 0)
+             (key_len == 1 || Arrow::AlignedLibC.memcmp(fp.name_ptr.as(Void*), key_ptr.as(Void*), key_len.to_u64) == 0)
             return expected
           end
         end
@@ -104,7 +105,7 @@ module Querious
           next if i == expected
           fp = plans[i]
           if fp.name_len == key_len && fp.first_byte == fb &&
-             (key_len == 1 || Columnar::AlignedLibC.memcmp(fp.name_ptr.as(Void*), key_ptr.as(Void*), key_len.to_u64) == 0)
+             (key_len == 1 || Arrow::AlignedLibC.memcmp(fp.name_ptr.as(Void*), key_ptr.as(Void*), key_len.to_u64) == 0)
             return i
           end
         end
@@ -345,9 +346,9 @@ module Querious
 
       private def try_decode(
         bytes : Bytes,
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch?
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch?
         return nil unless supported_schema?(schema)
         ptr = bytes.to_unsafe
         limit = bytes.size
@@ -371,9 +372,9 @@ module Querious
         ptr : Pointer(UInt8),
         start_pos : Int32,
         limit : Int32,
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch?
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch?
         ncols = schema.size
         plans = uninitialized StaticArray(FieldPlan, 64)
         ncols.times { |i| plans[i] = FieldPlan.new(schema[i]) }
@@ -487,7 +488,7 @@ module Querious
           case fp.kind
           when .utf8_view?
             total_bytes += 16 # StringView (16 bytes, 8-byte aligned)
-            if !is_null && str_lens[ci] > Columnar::StringView::INLINE_MAX_LEN
+            if !is_null && str_lens[ci] > Arrow::StringView::INLINE_MAX_LEN
               total_bytes += (str_lens[ci] + 7) & ~7
             end
           else
@@ -496,9 +497,9 @@ module Querious
           total_bytes += 8 if is_null # 1-word validity bitmap if null
         end
 
-        slab = Columnar::AlignedBuffer.allocate(total_bytes, pool: pool, zero: true)
+        slab = Arrow::AlignedBuffer.allocate(total_bytes, pool: pool, zero: true)
         base_ptr = slab.data_ptr
-        cols = Array(Columnar::ColumnArray).new(ncols)
+        cols = Array(Arrow::ColumnArray).new(ncols)
         off = 0
         begin
           ncols.times do |ci|
@@ -506,85 +507,85 @@ module Querious
             is_null = (seen_mask & bit) == 0_u64 || (null_mask & bit) != 0_u64
             fp = plans_ptr[ci]
             dt = fp.data_type
-            valid : Columnar::ValidityBitmap? = nil
+            valid : Arrow::ValidityBitmap? = nil
             if is_null
               # Slab is zero-initialized, so bit 0 is already 0 (null)!
-              valid = Columnar::ValidityBitmap.new(slab.slice(off, 8), 0, 1, 1)
+              valid = Arrow::ValidityBitmap.new(slab.slice(off, 8), 0, 1, 1)
               off += 8
             end
 
             case fp.kind
             when .int8?
               (base_ptr + off).as(Pointer(Int8))[0] = is_null ? 0_i8 : i64_vals[ci].to_i8!
-              cols << Columnar::Int8Array.new(slab.slice(off, 1), 1, valid, dt)
+              cols << Arrow::Int8Array.new(slab.slice(off, 1), 1, valid, dt)
               off += 8
             when .int16?
               (base_ptr + off).as(Pointer(Int16))[0] = is_null ? 0_i16 : i64_vals[ci].to_i16!
-              cols << Columnar::Int16Array.new(slab.slice(off, 2), 1, valid, dt)
+              cols << Arrow::Int16Array.new(slab.slice(off, 2), 1, valid, dt)
               off += 8
             when .int32?
               (base_ptr + off).as(Pointer(Int32))[0] = is_null ? 0_i32 : i64_vals[ci].to_i32!
-              cols << Columnar::Int32Array.new(slab.slice(off, 4), 1, valid, dt)
+              cols << Arrow::Int32Array.new(slab.slice(off, 4), 1, valid, dt)
               off += 8
             when .int64?
               (base_ptr + off).as(Pointer(Int64))[0] = is_null ? 0_i64 : i64_vals[ci]
-              cols << Columnar::Int64Array.new(slab.slice(off, 8), 1, valid, dt)
+              cols << Arrow::Int64Array.new(slab.slice(off, 8), 1, valid, dt)
               off += 8
             when .uint8?
               (base_ptr + off).as(Pointer(UInt8))[0] = is_null ? 0_u8 : u64_vals[ci].to_u8!
-              cols << Columnar::UInt8Array.new(slab.slice(off, 1), 1, valid, dt)
+              cols << Arrow::UInt8Array.new(slab.slice(off, 1), 1, valid, dt)
               off += 8
             when .uint16?
               (base_ptr + off).as(Pointer(UInt16))[0] = is_null ? 0_u16 : u64_vals[ci].to_u16!
-              cols << Columnar::UInt16Array.new(slab.slice(off, 2), 1, valid, dt)
+              cols << Arrow::UInt16Array.new(slab.slice(off, 2), 1, valid, dt)
               off += 8
             when .uint32?
               (base_ptr + off).as(Pointer(UInt32))[0] = is_null ? 0_u32 : u64_vals[ci].to_u32!
-              cols << Columnar::UInt32Array.new(slab.slice(off, 4), 1, valid, dt)
+              cols << Arrow::UInt32Array.new(slab.slice(off, 4), 1, valid, dt)
               off += 8
             when .uint64?
               (base_ptr + off).as(Pointer(UInt64))[0] = is_null ? 0_u64 : u64_vals[ci]
-              cols << Columnar::UInt64Array.new(slab.slice(off, 8), 1, valid, dt)
+              cols << Arrow::UInt64Array.new(slab.slice(off, 8), 1, valid, dt)
               off += 8
             when .float32?
               (base_ptr + off).as(Pointer(Float32))[0] = is_null ? 0.0_f32 : f64_vals[ci].to_f32
-              cols << Columnar::Float32Array.new(slab.slice(off, 4), 1, valid, dt)
+              cols << Arrow::Float32Array.new(slab.slice(off, 4), 1, valid, dt)
               off += 8
             when .float64?
               (base_ptr + off).as(Pointer(Float64))[0] = is_null ? 0.0_f64 : f64_vals[ci]
-              cols << Columnar::Float64Array.new(slab.slice(off, 8), 1, valid, dt)
+              cols << Arrow::Float64Array.new(slab.slice(off, 8), 1, valid, dt)
               off += 8
             when .boolean?
               base_ptr[off] = 1_u8 if !is_null && bool_vals[ci]
-              cols << Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(slab.slice(off, 8), 0, 1), valid, 1)
+              cols << Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(slab.slice(off, 8), 0, 1), valid, 1)
               off += 8
             when .utf8_view?
               views_slice = slab.slice(off, 16)
-              views_ptr = (base_ptr + off).as(Pointer(Columnar::StringView))
+              views_ptr = (base_ptr + off).as(Pointer(Arrow::StringView))
               off += 16
-              data_bufs = [] of Columnar::AlignedBuffer
+              data_bufs = [] of Arrow::AlignedBuffer
               if is_null
-                views_ptr[0] = Columnar::StringView.new
+                views_ptr[0] = Arrow::StringView.new
               else
                 slen = str_lens[ci]
                 sptr = str_ptrs[ci]
-                if slen <= Columnar::StringView::INLINE_MAX_LEN
-                  views_ptr[0] = Columnar::StringView.make_inline(sptr, slen)
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  views_ptr[0] = Arrow::StringView.make_inline(sptr, slen)
                 else
-                  Columnar::AlignedLibC.memcpy((base_ptr + off).as(Void*), sptr.as(Void*), slen.to_u64)
+                  Arrow::AlignedLibC.memcpy((base_ptr + off).as(Void*), sptr.as(Void*), slen.to_u64)
                   data_bufs << slab.slice(off, slen)
-                  views_ptr[0] = Columnar::StringView.make_outline(sptr, slen, 0, 0)
+                  views_ptr[0] = Arrow::StringView.make_outline(sptr, slen, 0, 0)
                   off += (slen + 7) & ~7
                 end
               end
-              cols << Columnar::Utf8ViewArray.new(views_slice, data_bufs, 1, valid)
+              cols << Arrow::Utf8ViewArray.new(views_slice, data_bufs, 1, valid)
             else
               valid.try(&.release)
               cols.each(&.release)
               return nil
             end
           end
-          Columnar::RecordBatch.new(schema, cols, 1, nil)
+          Arrow::RecordBatch.new(schema, cols, 1, nil)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -596,16 +597,16 @@ module Querious
       # Lightweight growable column writer for multi-row NDJSON streaming decode.
       private class FastBoolBuilder
         getter length : Int32 = 0
-        @bits : Columnar::AlignedBuffer
+        @bits : Arrow::AlignedBuffer
         @cap_bits : Int32
-        @validity : Columnar::ValidityBitmapBuilder
-        @pool : Columnar::MemoryPool
+        @validity : Arrow::ValidityBitmapBuilder
+        @pool : Arrow::MemoryPool
 
-        def initialize(initial_cap : Int32, @pool : Columnar::MemoryPool)
-          words = Columnar::ValidityBitmap.words_for_bits(Math.max(64, initial_cap))
-          @bits = Columnar::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
+        def initialize(initial_cap : Int32, @pool : Arrow::MemoryPool)
+          words = Arrow::ValidityBitmap.words_for_bits(Math.max(64, initial_cap))
+          @bits = Arrow::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
           @cap_bits = words * 64
-          @validity = Columnar::ValidityBitmapBuilder.new(initial_cap, pool: @pool)
+          @validity = Arrow::ValidityBitmapBuilder.new(initial_cap, pool: @pool)
         end
 
         @[AlwaysInline]
@@ -623,10 +624,10 @@ module Querious
           @length += 1
         end
 
-        def finish : Columnar::BooleanArray
+        def finish : Arrow::BooleanArray
           len = @length
           @length = 0
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(@bits, 0, len), @validity.finish, len)
+          Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(@bits, 0, len), @validity.finish, len)
         end
 
         def release : Nil
@@ -635,36 +636,36 @@ module Querious
         end
 
         private def grow : Nil
-          new_words = Columnar::ValidityBitmap.words_for_bits(@cap_bits * 2)
-          new_buf = Columnar::AlignedBuffer.allocate(new_words * 8, pool: @pool, zero: true)
-          old_bytes = Columnar::ValidityBitmap.bytes_for_bits(@length)
-          Columnar::AlignedLibC.memcpy(new_buf.data_ptr.as(Void*), @bits.data_ptr.as(Void*), old_bytes.to_u64) if old_bytes > 0
+          new_words = Arrow::ValidityBitmap.words_for_bits(@cap_bits * 2)
+          new_buf = Arrow::AlignedBuffer.allocate(new_words * 8, pool: @pool, zero: true)
+          old_bytes = Arrow::ValidityBitmap.bytes_for_bits(@length)
+          Arrow::AlignedLibC.memcpy(new_buf.data_ptr.as(Void*), @bits.data_ptr.as(Void*), old_bytes.to_u64) if old_bytes > 0
           @bits.release
           @bits = new_buf
           @cap_bits = new_words * 64
         end
       end
 
-      private alias FastColBuilder = Columnar::PrimitiveArrayBuilder(Int8) |
-                                     Columnar::PrimitiveArrayBuilder(Int16) |
-                                     Columnar::PrimitiveArrayBuilder(Int32) |
-                                     Columnar::PrimitiveArrayBuilder(Int64) |
-                                     Columnar::PrimitiveArrayBuilder(UInt8) |
-                                     Columnar::PrimitiveArrayBuilder(UInt16) |
-                                     Columnar::PrimitiveArrayBuilder(UInt32) |
-                                     Columnar::PrimitiveArrayBuilder(UInt64) |
-                                     Columnar::PrimitiveArrayBuilder(Float32) |
-                                     Columnar::PrimitiveArrayBuilder(Float64) |
+      private alias FastColBuilder = Arrow::PrimitiveArrayBuilder(Int8) |
+                                     Arrow::PrimitiveArrayBuilder(Int16) |
+                                     Arrow::PrimitiveArrayBuilder(Int32) |
+                                     Arrow::PrimitiveArrayBuilder(Int64) |
+                                     Arrow::PrimitiveArrayBuilder(UInt8) |
+                                     Arrow::PrimitiveArrayBuilder(UInt16) |
+                                     Arrow::PrimitiveArrayBuilder(UInt32) |
+                                     Arrow::PrimitiveArrayBuilder(UInt64) |
+                                     Arrow::PrimitiveArrayBuilder(Float32) |
+                                     Arrow::PrimitiveArrayBuilder(Float64) |
                                      FastBoolBuilder |
-                                     Columnar::Utf8ViewArrayBuilder
+                                     Arrow::Utf8ViewArrayBuilder
 
       private def try_decode_multi(
         ptr : Pointer(UInt8),
         start_pos : Int32,
         limit : Int32,
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch?
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch?
         # Estimate row count by counting '\n' bytes in a tight loop
         nl_count = 0
         scan = start_pos
@@ -684,18 +685,18 @@ module Querious
           ncols.times do |ci|
             dt = plans_ptr[ci].data_type
             b : FastColBuilder = case dt.kind
-            when .int8?      then Columnar::PrimitiveArrayBuilder(Int8).new(est_rows, pool: pool, data_type: dt)
-            when .int16?     then Columnar::PrimitiveArrayBuilder(Int16).new(est_rows, pool: pool, data_type: dt)
-            when .int32?     then Columnar::PrimitiveArrayBuilder(Int32).new(est_rows, pool: pool, data_type: dt)
-            when .int64?     then Columnar::PrimitiveArrayBuilder(Int64).new(est_rows, pool: pool, data_type: dt)
-            when .uint8?     then Columnar::PrimitiveArrayBuilder(UInt8).new(est_rows, pool: pool, data_type: dt)
-            when .uint16?    then Columnar::PrimitiveArrayBuilder(UInt16).new(est_rows, pool: pool, data_type: dt)
-            when .uint32?    then Columnar::PrimitiveArrayBuilder(UInt32).new(est_rows, pool: pool, data_type: dt)
-            when .uint64?    then Columnar::PrimitiveArrayBuilder(UInt64).new(est_rows, pool: pool, data_type: dt)
-            when .float32?   then Columnar::PrimitiveArrayBuilder(Float32).new(est_rows, pool: pool, data_type: dt)
-            when .float64?   then Columnar::PrimitiveArrayBuilder(Float64).new(est_rows, pool: pool, data_type: dt)
+            when .int8?      then Arrow::PrimitiveArrayBuilder(Int8).new(est_rows, pool: pool, data_type: dt)
+            when .int16?     then Arrow::PrimitiveArrayBuilder(Int16).new(est_rows, pool: pool, data_type: dt)
+            when .int32?     then Arrow::PrimitiveArrayBuilder(Int32).new(est_rows, pool: pool, data_type: dt)
+            when .int64?     then Arrow::PrimitiveArrayBuilder(Int64).new(est_rows, pool: pool, data_type: dt)
+            when .uint8?     then Arrow::PrimitiveArrayBuilder(UInt8).new(est_rows, pool: pool, data_type: dt)
+            when .uint16?    then Arrow::PrimitiveArrayBuilder(UInt16).new(est_rows, pool: pool, data_type: dt)
+            when .uint32?    then Arrow::PrimitiveArrayBuilder(UInt32).new(est_rows, pool: pool, data_type: dt)
+            when .uint64?    then Arrow::PrimitiveArrayBuilder(UInt64).new(est_rows, pool: pool, data_type: dt)
+            when .float32?   then Arrow::PrimitiveArrayBuilder(Float32).new(est_rows, pool: pool, data_type: dt)
+            when .float64?   then Arrow::PrimitiveArrayBuilder(Float64).new(est_rows, pool: pool, data_type: dt)
             when .boolean?   then FastBoolBuilder.new(est_rows, pool)
-            when .utf8_view? then Columnar::Utf8ViewArrayBuilder.new(est_rows, pool: pool)
+            when .utf8_view? then Arrow::Utf8ViewArrayBuilder.new(est_rows, pool: pool)
             else
               builders.each(&.release)
               return nil
@@ -763,7 +764,7 @@ module Querious
                     p = np
                   else
                     case b
-                    when Columnar::PrimitiveArrayBuilder(Int64)
+                    when Arrow::PrimitiveArrayBuilder(Int64)
                       v, np = parse_i64(ptr, p, limit)
                       if np < 0
                         builders.each(&.release)
@@ -771,7 +772,7 @@ module Querious
                       end
                       b.append(v)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(Float64)
+                    when Arrow::PrimitiveArrayBuilder(Float64)
                       v, np = parse_f64(ptr, p, limit)
                       if np < 0
                         builders.each(&.release)
@@ -779,7 +780,7 @@ module Querious
                       end
                       b.append(v)
                       p = np
-                    when Columnar::Utf8ViewArrayBuilder
+                    when Arrow::Utf8ViewArrayBuilder
                       if ptr[p] != '"'.ord.to_u8
                         builders.each(&.release)
                         return nil
@@ -799,7 +800,7 @@ module Querious
                       end
                       b.append(v)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(Int32)
+                    when Arrow::PrimitiveArrayBuilder(Int32)
                       v, np = parse_i64(ptr, p, limit)
                       if np < 0 || v < Int32::MIN || v > Int32::MAX
                         builders.each(&.release)
@@ -807,7 +808,7 @@ module Querious
                       end
                       b.append(v.to_i32!)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(Int16)
+                    when Arrow::PrimitiveArrayBuilder(Int16)
                       v, np = parse_i64(ptr, p, limit)
                       if np < 0 || v < Int16::MIN || v > Int16::MAX
                         builders.each(&.release)
@@ -815,7 +816,7 @@ module Querious
                       end
                       b.append(v.to_i16!)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(Int8)
+                    when Arrow::PrimitiveArrayBuilder(Int8)
                       v, np = parse_i64(ptr, p, limit)
                       if np < 0 || v < Int8::MIN || v > Int8::MAX
                         builders.each(&.release)
@@ -823,7 +824,7 @@ module Querious
                       end
                       b.append(v.to_i8!)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(UInt64)
+                    when Arrow::PrimitiveArrayBuilder(UInt64)
                       v, np = parse_u64(ptr, p, limit)
                       if np < 0
                         builders.each(&.release)
@@ -831,7 +832,7 @@ module Querious
                       end
                       b.append(v)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(UInt32)
+                    when Arrow::PrimitiveArrayBuilder(UInt32)
                       v, np = parse_u64(ptr, p, limit)
                       if np < 0 || v > UInt32::MAX
                         builders.each(&.release)
@@ -839,7 +840,7 @@ module Querious
                       end
                       b.append(v.to_u32!)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(UInt16)
+                    when Arrow::PrimitiveArrayBuilder(UInt16)
                       v, np = parse_u64(ptr, p, limit)
                       if np < 0 || v > UInt16::MAX
                         builders.each(&.release)
@@ -847,7 +848,7 @@ module Querious
                       end
                       b.append(v.to_u16!)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(UInt8)
+                    when Arrow::PrimitiveArrayBuilder(UInt8)
                       v, np = parse_u64(ptr, p, limit)
                       if np < 0 || v > UInt8::MAX
                         builders.each(&.release)
@@ -855,7 +856,7 @@ module Querious
                       end
                       b.append(v.to_u8!)
                       p = np
-                    when Columnar::PrimitiveArrayBuilder(Float32)
+                    when Arrow::PrimitiveArrayBuilder(Float32)
                       v, np = parse_f64(ptr, p, limit)
                       if np < 0
                         builders.each(&.release)
@@ -902,13 +903,13 @@ module Querious
             row_count += 1
           end
 
-          cols = Array(Columnar::ColumnArray).new(ncols)
+          cols = Array(Arrow::ColumnArray).new(ncols)
           begin
             ncols.times do |ci|
-              cols << b_ptr[ci].finish.as(Columnar::ColumnArray)
+              cols << b_ptr[ci].finish.as(Arrow::ColumnArray)
             end
             builders.clear
-            Columnar::RecordBatch.new(schema, cols, row_count, nil)
+            Arrow::RecordBatch.new(schema, cols, row_count, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -928,10 +929,10 @@ module Querious
 
       def decode(
         msg : NATS::Message,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         format : PayloadFormat = PayloadFormat::Json,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
         if format.json?
           FastNatsJsonDecoder.decode(msg.data_string, schema, pool)
         else
@@ -941,10 +942,10 @@ module Querious
 
       def decode(
         msg : NATS::JetStream::Message,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         format : PayloadFormat = PayloadFormat::Json,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
         if format.json?
           FastNatsJsonDecoder.decode(msg.data_string, schema, pool)
         else
@@ -954,10 +955,10 @@ module Querious
 
       def decode_payload(
         payload : String | Bytes,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         format : PayloadFormat = PayloadFormat::Json,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
         if format.json?
           if payload.is_a?(String)
             FastNatsJsonDecoder.decode(payload, schema, pool)
@@ -973,9 +974,9 @@ module Querious
       # Builds a callback bridging `NATS::Message` delivery directly into a
       # `StreamSender` with automatic batch release on early cancellation.
       def bridge_callback(
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         sender : StreamSender,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         format : PayloadFormat = PayloadFormat::Json,
       ) : Proc(NATS::Message, Nil)
         ->(msg : NATS::Message) do
@@ -997,7 +998,7 @@ module Querious
 
       getter client : NATS::Client
       getter subject : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter format : PayloadFormat
       getter queue_group : String?
       getter? jetstream : Bool
@@ -1007,7 +1008,7 @@ module Querious
       def initialize(
         @client : NATS::Client,
         @subject : String,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @format : PayloadFormat = PayloadFormat::Json,
         @queue_group : String? = nil,
         @jetstream : Bool = false,
@@ -1044,8 +1045,8 @@ module Querious
     class NatsScanExec < ExecutionPlan
       getter client : NATS::Client
       getter subject : String
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter format : PayloadFormat
       getter queue_group : String?
       getter? jetstream : Bool
@@ -1057,7 +1058,7 @@ module Querious
       def initialize(
         @client : NATS::Client,
         @subject : String,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @format : PayloadFormat = PayloadFormat::Json,
         @queue_group : String? = nil,
         @jetstream : Bool = false,
@@ -1113,7 +1114,7 @@ module Querious
       end
 
       private class NatsStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @client : NATS::Client
         @channel : Channel(StreamMessage)
@@ -1121,13 +1122,14 @@ module Querious
         @closed = Atomic(Bool).new(false)
         @in_flight = Atomic(Int32).new(0)
         @emitted = Atomic(Int64).new(0_i64)
-        @sub_mutex = Mutex.new
+        @sub_mutex = Sync::Mutex.new
+        @drain_ch = Channel(Nil).new(1)
         @subscription : NATS::Subscription? = nil
 
         def initialize(
           @client : NATS::Client,
           subject : String,
-          @schema : Columnar::Schema,
+          @schema : Arrow::Schema,
           format : PayloadFormat,
           queue_group : String?,
           jetstream : Bool,
@@ -1210,9 +1212,17 @@ module Querious
           drain_channel
 
           # Wait for any in-flight subscription callback to finish releasing its batch.
-          deadline = Time.instant + 2.seconds
-          while @in_flight.get > 0 && Time.instant < deadline
-            sleep 1.millisecond
+          if @in_flight.get > 0
+            deadline = Time.instant + 2.seconds
+            while @in_flight.get > 0
+              remaining = deadline - Time.instant
+              break if remaining <= Time::Span.zero
+              select
+              when @drain_ch.receive?
+              when timeout(remaining)
+                break
+              end
+            end
           end
           drain_channel
         end
@@ -1224,7 +1234,7 @@ module Querious
 
         private def drain_channel : Nil
           while (queued = @channel.receive?)
-            queued.release if queued.is_a?(Columnar::RecordBatch)
+            queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
 
@@ -1233,7 +1243,7 @@ module Querious
           format : PayloadFormat,
           fetch : Int64?,
           sender : StreamSender,
-          pool : Columnar::MemoryPool,
+          pool : Arrow::MemoryPool,
           &on_accepted : -> Nil
         ) : Nil
           @in_flight.add(1)
@@ -1287,7 +1297,12 @@ module Querious
               end
             end
           ensure
-            @in_flight.sub(1)
+            if @in_flight.sub(1) == 1 && @closed.get
+              select
+              when @drain_ch.send(nil)
+              else
+              end
+            end
           end
         end
       end

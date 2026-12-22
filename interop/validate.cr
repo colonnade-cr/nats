@@ -105,8 +105,8 @@ def wait_for_nats_ready(url : String, timeout : Time::Span = 30.seconds) : Nil
   raise "Timed out waiting for NATS at #{url} (last error: #{last_err})"
 end
 
-def with_checked_pool(runner : ValidationRunner, & : Querious::Columnar::MemoryPool ->) : Nil
-  pool = Querious::Columnar::MemoryPool.new
+def with_checked_pool(runner : ValidationRunner, & : Arrow::MemoryPool ->) : Nil
+  pool = Arrow::MemoryPool.new
   begin
     yield pool
     runner.assert_eq(pool.used_bytes, 0_i64, "MemoryPool leaked bytes")
@@ -336,10 +336,10 @@ begin
           idle_heartbeat: 100.milliseconds,
         )
 
-        ev_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("kind", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+        ev_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("kind", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
         ])
 
         session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
@@ -359,8 +359,8 @@ begin
         vals = [] of Int64
         begin
           batches.each do |b|
-            id_c = b["id"].as(Querious::Columnar::Int64Array)
-            val_c = b["val"].as(Querious::Columnar::Int64Array)
+            id_c = b["id"].as(Arrow::Int64Array)
+            val_c = b["val"].as(Arrow::Int64Array)
             b.row_count.times do |i|
               ids << id_c[i].not_nil!
               vals << val_c[i].not_nil!
@@ -392,10 +392,10 @@ begin
       pub = NATS::Client.new(URI.parse(nats_url))
       sub = NATS::Client.new(URI.parse(nats_url))
       begin
-        tick_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("seq", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("symbol", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: false),
+        tick_schema = Arrow::Schema.new([
+          Arrow::Field.new("seq", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("symbol", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
         ])
 
         session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
@@ -427,8 +427,8 @@ begin
         prices = [] of Float64
         begin
           batches.each do |b|
-            s_col = b["seq"].as(Querious::Columnar::Int64Array)
-            p_col = b["price"].as(Querious::Columnar::Float64Array)
+            s_col = b["seq"].as(Arrow::Int64Array)
+            p_col = b["price"].as(Arrow::Float64Array)
             b.row_count.times do |i|
               seqs << s_col[i].not_nil!
               prices << p_col[i].not_nil!
@@ -443,9 +443,9 @@ begin
         runner.assert_eq(prices, [60000.0, 61500.0, 63000.0], "NATS SQL filtered prices")
 
         # Debezium CDC over real NATS -> MaterializedView
-        cdc_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+        cdc_schema = Arrow::Schema.new([
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
         cdc_subj = "querious.interop.cdc.#{run_id}"
         session.register_table(
@@ -464,7 +464,7 @@ begin
         begin
           2.times do
             msg = cdc_stream.next_message
-            if msg.is_a?(Querious::Columnar::RecordBatch)
+            if msg.is_a?(Arrow::RecordBatch)
               begin
                 mv.apply_batch(msg)
               ensure
