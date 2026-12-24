@@ -1,13 +1,22 @@
 # querious-nats
 
-NATS and NATS JetStream streaming source (`NatsSourceTable`) and sink (`NatsSink`) connectors for Querious, powered by `jgaskins/nats`—providing the Crystal equivalent of Arroyo's NATS/JetStream streaming connector for continuous SQL ingestion and output.
+NATS and NATS JetStream streaming source (`NatsSourceTable`) and sink (`NatsSink`) connectors for [Querious](https://github.com/querious-cr/querious), powered by [`jgaskins/nats`](https://github.com/jgaskins/nats)—providing the Crystal equivalent of Arroyo's NATS/JetStream streaming connector for continuous SQL ingestion and output.
 
 ## Features
 
-- **Core NATS & JetStream sources (`Connectors::NatsSourceTable`):** Streams messages from NATS subjects (with optional queue groups) or durable JetStream consumers (`jetstream: true`, `auto_ack`) as an unbounded `TableProvider`.
-- **Fast zero-allocation JSON & Debezium CDC decoding:** Uses `FastNatsJsonDecoder` and `NatsMessageAdapter` (`PayloadFormat::Json` or Debezium CDC) to decode incoming payloads directly into `Querious::Columnar::RecordBatch`es.
+- **Core NATS & JetStream sources (`Connectors::NatsSourceTable`):** Streams messages from NATS subjects (with optional queue groups) or durable JetStream consumers (`jetstream: true`, `jetstream_consumer`, `auto_ack`) as an unbounded `TableProvider`.
+- **Fast zero-allocation JSON & Debezium CDC decoding:** Uses `FastNatsJsonDecoder` and `NatsMessageAdapter` (`PayloadFormat::Json` or `PayloadFormat::DebeziumCdc`) to decode incoming payloads directly into off-GC `Arrow::RecordBatch`es.
 - **Projection & limit pushdown (`NatsScanExec`):** Decodes only projected columns and cleanly unsubscribes on cancellation or `LIMIT` completion.
-- **Streaming `NatsSink`:** Publishes query output `RecordBatchStream`s to NATS subjects either row-by-row or in batched payloads (`batch_mode: true`).
+- **Streaming `NatsSink`:** Publishes query output `RecordBatchStream`s to NATS subjects either row-by-row as JSON or in batched NDJSON payloads (`batch_mode: true`).
+
+## Architecture / Built On
+
+`querious-nats` builds on the standalone [`jgaskins/nats`](https://github.com/jgaskins/nats) client (`NATS::Client` and `NATS::JetStream`) and `querious-connectors` (`PayloadFormat`, `PayloadDecoder`, `NdjsonCodec`). On top of `NATS::Client`, `querious-nats` adds:
+
+- `Querious::Connectors::FastNatsJsonDecoder` — zero-DOM streaming JSON/NDJSON decoder writing directly into `Arrow::RecordBatch`es (with fallback to `PayloadDecoder`)
+- `Querious::Connectors::NatsMessageAdapter` — decodes `NATS::Message` / `NATS::JetStream::Message` payloads and bridges callbacks to `StreamSender`
+- `Querious::Connectors::NatsSourceTable` & `Querious::Connectors::NatsScanExec` — Core NATS and JetStream streaming `TableProvider` / `ExecutionPlan`
+- `Querious::Connectors::NatsSink` — `RecordBatchStream` publisher to NATS subjects
 
 ## Installation
 
@@ -28,16 +37,16 @@ dependencies:
 require "querious-nats"
 
 nats = NATS::Client.new(URI.parse("nats://127.0.0.1:4222"))
-schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("event", Querious::Columnar::DataType.utf8_view, nullable: false),
+schema = Arrow::Schema.new([
+  Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
 ])
 
 session = Querious::Session.new
 session.register_table("clicks", Querious::Connectors::NatsSourceTable.new(nats, "events.clicks", schema))
 
 sink = Querious::Connectors::NatsSink.new(nats, "events.clicks.filtered")
-plan = session.sql("SELECT id, event FROM clicks WHERE event = 'purchase'")
+plan = session.sql("SELECT id, event FROM clicks WHERE event = 'purchase' LIMIT 10")
 sink.write_stream(session.execute_stream(plan))
 ```
 
@@ -48,3 +57,7 @@ crystal spec
 crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 ```
+
+## License
+
+MIT

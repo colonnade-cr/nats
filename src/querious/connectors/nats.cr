@@ -36,6 +36,8 @@ module Querious
         end
       end
 
+      # Decodes a JSON or NDJSON `payload` string directly into an `Arrow::RecordBatch`
+      # matching `schema`, falling back to `PayloadDecoder` for complex/escaped inputs.
       def decode(
         payload : String,
         schema : Arrow::Schema,
@@ -47,6 +49,8 @@ module Querious
         PayloadDecoder.decode(payload, schema, PayloadFormat::Json, pool)
       end
 
+      # Decodes raw UTF-8 JSON/NDJSON `bytes` directly into an `Arrow::RecordBatch`
+      # matching `schema`, falling back to `PayloadDecoder` when needed.
       def decode_bytes(
         bytes : Bytes,
         schema : Arrow::Schema,
@@ -927,6 +931,7 @@ module Querious
     module NatsMessageAdapter
       extend self
 
+      # Decodes a Core `NATS::Message` into an `Arrow::RecordBatch`.
       def decode(
         msg : NATS::Message,
         schema : Arrow::Schema,
@@ -940,6 +945,7 @@ module Querious
         end
       end
 
+      # Decodes a `NATS::JetStream::Message` into an `Arrow::RecordBatch`.
       def decode(
         msg : NATS::JetStream::Message,
         schema : Arrow::Schema,
@@ -953,6 +959,7 @@ module Querious
         end
       end
 
+      # Decodes a raw `String` or `Bytes` message payload using `format`.
       def decode_payload(
         payload : String | Bytes,
         schema : Arrow::Schema,
@@ -993,6 +1000,23 @@ module Querious
 
     # Unbounded streaming `TableProvider` subscribing to a NATS subject (or
     # JetStream push consumer / subject) via `jgaskins/nats` `NATS::Client`.
+    #
+    # Supports JSON/NDJSON (`PayloadFormat::Json`) and Debezium CDC
+    # (`PayloadFormat::DebeziumCdc`) payloads, optional queue groups for load
+    # balancing, and automatic JetStream message acknowledgement (`auto_ack`).
+    #
+    # ```
+    # require "querious-nats"
+    #
+    # nats = NATS::Client.new(URI.parse("nats://127.0.0.1:4222"))
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
+    # ])
+    # source = Querious::Connectors::NatsSourceTable.new(nats, "events.clicks", schema)
+    # session = Querious::Session.new
+    # session.register_table("clicks", source)
+    # ```
     class NatsSourceTable
       include TableProvider
 
@@ -1005,6 +1029,7 @@ module Querious
       getter? auto_ack : Bool
       getter jetstream_consumer : NATS::JetStream::Consumer?
 
+      # Creates a NATS/JetStream streaming `TableProvider` over `subject`.
       def initialize(
         @client : NATS::Client,
         @subject : String,
@@ -1017,10 +1042,14 @@ module Querious
       )
       end
 
+      # Always returns `Boundedness::Unbounded` (bounded scans occur when a
+      # `LIMIT` / `fetch` is pushed down to `NatsScanExec`).
       def boundedness : Boundedness
         Boundedness::Unbounded
       end
 
+      # Produces a `NatsScanExec` physical plan with optional column `projection`
+      # and row-count `fetch` limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -1311,12 +1340,18 @@ module Querious
     # Consumes a `RecordBatchStream` and publishes rows (individually as JSON
     # messages, or per-batch as NDJSON when `batch_mode: true`) to a NATS
     # subject via `NATS::Client#publish`, releasing every batch cleanly.
+    #
+    # ```
+    # sink = Querious::Connectors::NatsSink.new(nats, "events.filtered", batch_mode: false)
+    # written = sink.write_stream(session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")))
+    # ```
     class NatsSink
       getter client : NATS::Client
       getter subject : String
       getter? batch_mode : Bool
       getter? flush : Bool
 
+      # Creates a `NatsSink` publishing to `subject` via `client`.
       def initialize(
         @client : NATS::Client,
         @subject : String,
@@ -1325,6 +1360,9 @@ module Querious
       )
       end
 
+      # Drains `stream`, publishing each row (or NDJSON batch when `batch_mode`
+      # is `true`) to `#subject`, releasing every `RecordBatch`, and returning
+      # the total number of rows published.
       def write_stream(stream : RecordBatchStream) : Int64
         written = 0_i64
         stream.each_batch do |batch|
@@ -1357,6 +1395,7 @@ module Querious
         written
       end
 
+      # Convenience class-level wrapper constructing a `NatsSink` and invoking `#write_stream`.
       def self.write_stream(
         stream : RecordBatchStream,
         client : NATS::Client,
