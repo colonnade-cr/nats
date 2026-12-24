@@ -12,6 +12,19 @@ module Querious
     # High-throughput zero-DOM streaming JSON / NDJSON decoder directly into
     # off-GC `Arrow::RecordBatch`es, with 100% fallback parity to `PayloadDecoder`
     # on edge cases (malformed JSON, escapes, coercions, duplicate keys, nested types).
+    #
+    # ```
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
+    # ])
+    # batch = Querious::Connectors::FastNatsJsonDecoder.decode(
+    #   %({"id":1,"event":"click"}),
+    #   schema,
+    #   Arrow::MemoryPool.default,
+    # )
+    # batch.release
+    # ```
     module FastNatsJsonDecoder
       extend self
 
@@ -928,6 +941,15 @@ module Querious
     # Lightweight adapter for decoding `NATS::Message` / `NATS::JetStream::Message`
     # payloads into off-GC `RecordBatch`es and bridging subscription callbacks to
     # Querious `StreamSender`s.
+    #
+    # ```
+    # batch = Querious::Connectors::NatsMessageAdapter.decode_payload(
+    #   %({"id":42,"event":"signup"}),
+    #   schema,
+    #   Querious::Connectors::PayloadFormat::Json,
+    # )
+    # batch.release
+    # ```
     module NatsMessageAdapter
       extend self
 
@@ -1020,13 +1042,21 @@ module Querious
     class NatsSourceTable
       include TableProvider
 
+      # Underlying NATS client connection used to create subscriptions.
       getter client : NATS::Client
+      # NATS subject (or wildcard pattern) subscribed to by this source.
       getter subject : String
+      # Target Arrow schema for decoded message rows.
       getter schema : Arrow::Schema
+      # Payload encoding format (`PayloadFormat::Json` or `PayloadFormat::DebeziumCdc`).
       getter format : PayloadFormat
+      # Optional NATS queue group name for load-balanced message consumption.
       getter queue_group : String?
+      # Returns `true` when subscribing via NATS JetStream rather than Core NATS.
       getter? jetstream : Bool
+      # Returns `true` when JetStream messages are acknowledged automatically after acceptance.
       getter? auto_ack : Bool
+      # Optional pre-configured JetStream push consumer to bind to instead of `subject`.
       getter jetstream_consumer : NATS::JetStream::Consumer?
 
       # Creates a NATS/JetStream streaming `TableProvider` over `subject`.
@@ -1071,19 +1101,46 @@ module Querious
     end
 
     # Physical scan operator for `NatsSourceTable`.
+    #
+    # Subscribes to a Core NATS subject or JetStream consumer on partition 0,
+    # decodes incoming payloads into off-GC `Arrow::RecordBatch`es, and enforces
+    # optional column projection and `fetch` row-limit pushdown.
+    #
+    # ```
+    # exec = Querious::Connectors::NatsScanExec.new(
+    #   nats,
+    #   "events.clicks",
+    #   schema,
+    #   fetch: 100_i64,
+    # )
+    # stream = exec.execute(0, Querious::TaskContext.new)
+    # stream.close
+    # ```
     class NatsScanExec < ExecutionPlan
+      # Underlying NATS client connection used for the subscription.
       getter client : NATS::Client
+      # NATS subject (or wildcard pattern) being scanned.
       getter subject : String
+      # Unprojected source table schema prior to applying `#projection`.
       getter full_schema : Arrow::Schema
+      # Output Arrow schema emitted by this scan (projected if `#projection` is set).
       getter schema : Arrow::Schema
+      # Payload encoding format used to decode each message.
       getter format : PayloadFormat
+      # Optional NATS queue group name for load-balanced consumption.
       getter queue_group : String?
+      # Returns `true` when subscribing via NATS JetStream rather than Core NATS.
       getter? jetstream : Bool
+      # Returns `true` when JetStream messages are acknowledged automatically after acceptance.
       getter? auto_ack : Bool
+      # Optional pre-configured JetStream push consumer bound to this scan.
       getter jetstream_consumer : NATS::JetStream::Consumer?
+      # Optional column projection indices applied to `#full_schema`.
       getter projection : Array(Int32)?
+      # Optional maximum row count pushed down from a `LIMIT` clause.
       getter fetch : Int64?
 
+      # Creates a physical NATS/JetStream scan operator over `subject`.
       def initialize(
         @client : NATS::Client,
         @subject : String,
@@ -1103,14 +1160,18 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded` when `#fetch` is set, or `Boundedness::Unbounded` otherwise.
       def boundedness : Boundedness
         @fetch ? Boundedness::Bounded : Boundedness::Unbounded
       end
 
+      # Returns an empty array because `NatsScanExec` is a leaf scan operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Starts the NATS/JetStream subscription for `partition` (must be `0`) and
+      # returns a streaming `RecordBatchStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("NatsScanExec only has 1 partition, got #{partition}") unless partition == 0
         NatsStream.new(
@@ -1127,6 +1188,7 @@ module Querious
         )
       end
 
+      # Formats a human-readable plan description for `EXPLAIN` output.
       def describe(io : IO, indent : Int32 = 0) : Nil
         kind = @jetstream || @jetstream_consumer ? "jetstream" : "core"
         parts = ["NatsScanExec: #{@subject.inspect} mode=#{kind} format=#{@format}"]
@@ -1346,9 +1408,13 @@ module Querious
     # written = sink.write_stream(session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")))
     # ```
     class NatsSink
+      # Underlying NATS client connection used to publish messages.
       getter client : NATS::Client
+      # Destination NATS subject for published messages.
       getter subject : String
+      # Returns `true` when each `RecordBatch` is published as a single NDJSON message instead of one message per row.
       getter? batch_mode : Bool
+      # Returns `true` when `NATS::Client#flush` is invoked after draining the stream.
       getter? flush : Bool
 
       # Creates a `NatsSink` publishing to `subject` via `client`.
@@ -1396,6 +1462,15 @@ module Querious
       end
 
       # Convenience class-level wrapper constructing a `NatsSink` and invoking `#write_stream`.
+      #
+      # ```
+      # written = Querious::Connectors::NatsSink.write_stream(
+      #   session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")),
+      #   nats,
+      #   "events.filtered",
+      #   batch_mode: true,
+      # )
+      # ```
       def self.write_stream(
         stream : RecordBatchStream,
         client : NATS::Client,
