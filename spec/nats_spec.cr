@@ -188,7 +188,7 @@ private class MockNatsServer
   end
 end
 
-describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAdapter, NatsSourceTable, NatsSink)" do
+describe "Colonnade NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAdapter, NatsSourceTable, NatsSink)" do
   tick_schema = Arrow::Schema.new([
     Arrow::Field.new("seq", Arrow::DataType.int64, nullable: false),
     Arrow::Field.new("symbol", Arrow::DataType.utf8_view, nullable: false),
@@ -220,7 +220,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       begin
         # Test NatsMessageAdapter direct message decoding
         sample_msg = NATS::Message.new("ticks.test", %({"seq":42,"symbol":"SOL","price":150.5}))
-        adapted = Querious::Connectors::NatsMessageAdapter.decode(sample_msg, tick_schema, pool: pool)
+        adapted = Colonnade::Connectors::NatsMessageAdapter.decode(sample_msg, tick_schema, pool: pool)
         begin
           adapted.row_count.should eq(1)
           adapted["seq"].as(Arrow::Int64Array)[0].should eq(42_i64)
@@ -231,18 +231,18 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         end
 
         # Seed an in-memory source table -> NatsSink -> real NATS TCP -> NatsSourceTable -> SQL!
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        nats_source = Querious::Connectors::NatsSourceTable.new(
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        nats_source = Colonnade::Connectors::NatsSourceTable.new(
           sub_client,
           "ticks.live",
           tick_schema,
-          queue_group: "querious-workers",
+          queue_group: "colonnade-workers",
         )
-        nats_source.boundedness.should eq(Querious::Boundedness::Unbounded)
+        nats_source.boundedness.should eq(Colonnade::Boundedness::Unbounded)
         session.register_table("nats_ticks", nats_source)
 
         # Prepare source batch for NatsSink to publish
-        src_batch = Querious::Connectors::NdjsonCodec.parse_lines([
+        src_batch = Colonnade::Connectors::NdjsonCodec.parse_lines([
           %({"seq":1,"symbol":"BTC","price":60000.0}),
           %({"seq":2,"symbol":"ETH","price":3000.0}),
           %({"seq":3,"symbol":"BTC","price":61000.0}),
@@ -258,7 +258,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
 
         # Give SUB frame a moment to be processed by mock server, then publish via NatsSink
         sub_client.flush
-        published = Querious::Connectors::NatsSink.write_stream(
+        published = Colonnade::Connectors::NatsSink.write_stream(
           session.execute_stream(session.sql("SELECT seq, symbol, price FROM seed_ticks")),
           pub_client,
           "ticks.live",
@@ -291,11 +291,11 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
           Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
-        cdc_nats = Querious::Connectors::NatsSourceTable.new(
+        cdc_nats = Colonnade::Connectors::NatsSourceTable.new(
           sub_client,
           "db.orders",
           cdc_schema,
-          format: Querious::Connectors::PayloadFormat::DebeziumCdc,
+          format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
         )
         session.register_table("nats_cdc_orders", cdc_nats)
         cdc_stream = session.execute_stream(
@@ -307,7 +307,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         pub_client.publish("db.orders", %({"op":"u","before":{"region":"eu","amount":100.0},"after":{"region":"eu","amount":175.0}}))
         pub_client.flush
 
-        mv = Querious::MaterializedView.new(cdc_stream.schema)
+        mv = Colonnade::MaterializedView.new(cdc_stream.schema)
         begin
           # 1st batch: +I (eu, 100.0); 2nd batch: -U (eu, 100.0), +U (eu, 175.0)
           2.times do
@@ -326,16 +326,16 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         mv.rows.should eq([{"region" => "eu", "total" => 175.0}])
 
         # Verify NatsSink batch_mode: true publishes multi-line NDJSON frames decoded cleanly by NatsSourceTable
-        batch_src = Querious::Connectors::NdjsonCodec.parse_lines([
+        batch_src = Colonnade::Connectors::NdjsonCodec.parse_lines([
           %({"seq":10,"symbol":"AVAX","price":40.0}),
           %({"seq":11,"symbol":"AVAX","price":42.0}),
         ], tick_schema, pool)
         batch_src_tbl = session.register_batches("batch_seed", tick_schema, [batch_src])
-        session.register_table("nats_batch_ticks", Querious::Connectors::NatsSourceTable.new(sub_client, "ticks.batch", tick_schema))
+        session.register_table("nats_batch_ticks", Colonnade::Connectors::NatsSourceTable.new(sub_client, "ticks.batch", tick_schema))
         batch_stream = session.execute_stream(session.sql("SELECT seq, price FROM nats_batch_ticks LIMIT 2"))
         sub_client.flush
 
-        sink = Querious::Connectors::NatsSink.new(pub_client, "ticks.batch", batch_mode: true)
+        sink = Colonnade::Connectors::NatsSink.new(pub_client, "ticks.batch", batch_mode: true)
         sink.write_stream(session.execute_stream(session.sql("SELECT seq, symbol, price FROM batch_seed"))).should eq(2_i64)
         pub_client.flush
 
@@ -362,12 +362,12 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       sub2 = NATS::Client.new(mock_server.uri)
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
         # 1. Verify NatsSourceTable performs PING/PONG RTT flush inside NatsStream#initialize
         #    so publishing immediately from pub_client without manual sub1.flush never races.
         pings_before = mock_server.ping_count.get
-        session.register_table("sync_ticks", Querious::Connectors::NatsSourceTable.new(sub1, "ticks.sync", tick_schema))
+        session.register_table("sync_ticks", Colonnade::Connectors::NatsSourceTable.new(sub1, "ticks.sync", tick_schema))
         sync_stream = session.execute_stream(session.sql("SELECT seq FROM sync_ticks LIMIT 2"))
         mock_server.ping_count.get.should be > pings_before
 
@@ -415,7 +415,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         sub2.unsubscribe(qs2)
 
         # 3. Malformed JSON error propagation with zero MemoryPool leaks
-        session.register_table("bad_ticks", Querious::Connectors::NatsSourceTable.new(sub1, "ticks.bad", tick_schema))
+        session.register_table("bad_ticks", Colonnade::Connectors::NatsSourceTable.new(sub1, "ticks.bad", tick_schema))
         bad_stream = session.execute_stream(session.sql("SELECT seq FROM bad_ticks LIMIT 1"))
         pub_client.publish("ticks.bad", "not-json{{{")
         pub_client.flush
@@ -434,7 +434,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
   it "decodes single-row JSON across all primitive, boolean, inline/outline UTF-8 types, nulls, and skipped unknown fields via FastNatsJsonDecoder" do
     with_checked_pool do |pool|
       payload = %({"extra_obj":{"nested":[1,2,"hi\\"there",true,false,null]},"long_s":"this-is-an-outline-utf8-string-over-12-bytes","i8":-12,"i16":-300,"i32":-70000,"i64":-9000000000,"u8":250,"u16":60000,"u32":4000000000,"u64":18000000000000000000,"f32":1.5,"f64":-3.25e2,"flag":true,"short_s":"tiny","extra_arr":[10,{"k":null}]})
-      batch = Querious::Connectors::FastNatsJsonDecoder.decode(payload, full_types_schema, pool)
+      batch = Colonnade::Connectors::FastNatsJsonDecoder.decode(payload, full_types_schema, pool)
       begin
         batch.row_count.should eq(1)
         batch["i8"].as(Arrow::Int8Array)[0].should eq(-12_i8)
@@ -455,7 +455,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       end
 
       # Explicit nulls and missing keys in single-row fast path (and empty object `{}`)
-      partial = Querious::Connectors::FastNatsJsonDecoder.decode_bytes(
+      partial = Colonnade::Connectors::FastNatsJsonDecoder.decode_bytes(
         %({"i64":null,"flag":false,"short_s":null}).to_slice,
         full_types_schema,
         pool,
@@ -471,7 +471,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         partial.release
       end
 
-      empty_obj = Querious::Connectors::FastNatsJsonDecoder.decode("{}", full_types_schema, pool)
+      empty_obj = Colonnade::Connectors::FastNatsJsonDecoder.decode("{}", full_types_schema, pool)
       begin
         empty_obj.row_count.should eq(1)
         full_types_schema.size.times { |ci| empty_obj[ci].null?(0).should be_true }
@@ -491,7 +491,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         end
       end
       ndjson = lines.join("\n") + "\n\n"
-      batch = Querious::Connectors::FastNatsJsonDecoder.decode_bytes(ndjson.to_slice, full_types_schema, pool)
+      batch = Colonnade::Connectors::FastNatsJsonDecoder.decode_bytes(ndjson.to_slice, full_types_schema, pool)
       begin
         batch.row_count.should eq(80)
         batch["i8"].null?(0).should be_true
@@ -522,7 +522,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
   it "falls back transparently to PayloadDecoder on escaped strings, duplicate keys, empty payloads, and unsupported schema types" do
     with_checked_pool do |pool|
       # Escaped string (quotes + newline + unicode escape)
-      escaped = Querious::Connectors::FastNatsJsonDecoder.decode(
+      escaped = Colonnade::Connectors::FastNatsJsonDecoder.decode(
         %({"seq":7,"symbol":"A\\n\\"B\\"\\u0021","price":12.5}),
         tick_schema,
         pool,
@@ -536,7 +536,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       end
 
       # Duplicate key triggers fallback (last value wins in standard JSON)
-      dup = Querious::Connectors::FastNatsJsonDecoder.decode(
+      dup = Colonnade::Connectors::FastNatsJsonDecoder.decode(
         %({"seq":1,"seq":9,"symbol":"DUP","price":1.0}),
         tick_schema,
         pool,
@@ -549,7 +549,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       end
 
       # Whitespace-only payload -> empty 0-row batch
-      blank = Querious::Connectors::FastNatsJsonDecoder.decode("   \t\r\n  ", tick_schema, pool)
+      blank = Colonnade::Connectors::FastNatsJsonDecoder.decode("   \t\r\n  ", tick_schema, pool)
       begin
         blank.row_count.should eq(0)
         blank.empty?.should be_true
@@ -561,7 +561,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       date_schema = Arrow::Schema.new([
         Arrow::Field.new("d", Arrow::DataType.date32, nullable: false),
       ])
-      db = Querious::Connectors::FastNatsJsonDecoder.decode(%({"d":20000}), date_schema, pool)
+      db = Colonnade::Connectors::FastNatsJsonDecoder.decode(%({"d":20000}), date_schema, pool)
       begin
         db.row_count.should eq(1)
         db["d"].as(Arrow::Int32Array)[0].should eq(20000_i32)
@@ -580,7 +580,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         reply_to: "$JS.ACK.TICKS.C1.1.55.55.1700000000000000000.0",
       )
       js_msg = NATS::JetStream::Message.new(raw_js)
-      js_batch = Querious::Connectors::NatsMessageAdapter.decode(js_msg, tick_schema, pool: pool)
+      js_batch = Colonnade::Connectors::NatsMessageAdapter.decode(js_msg, tick_schema, pool: pool)
       begin
         js_batch.row_count.should eq(1)
         js_batch["seq"].as(Arrow::Int64Array)[0].should eq(55_i64)
@@ -590,20 +590,20 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       end
 
       # decode_payload with String and Bytes in JSON and DebeziumCdc modes
-      b_str = Querious::Connectors::NatsMessageAdapter.decode_payload(
+      b_str = Colonnade::Connectors::NatsMessageAdapter.decode_payload(
         %({"seq":1,"symbol":"ADA","price":0.5}),
         tick_schema,
         pool: pool,
       )
-      b_bytes = Querious::Connectors::NatsMessageAdapter.decode_payload(
+      b_bytes = Colonnade::Connectors::NatsMessageAdapter.decode_payload(
         %({"seq":2,"symbol":"XRP","price":0.6}).to_slice,
         tick_schema,
         pool: pool,
       )
-      cdc_bytes = Querious::Connectors::NatsMessageAdapter.decode_payload(
+      cdc_bytes = Colonnade::Connectors::NatsMessageAdapter.decode_payload(
         %({"op":"c","after":{"seq":3,"symbol":"LINK","price":15.0}}).to_slice,
         tick_schema,
-        format: Querious::Connectors::PayloadFormat::DebeziumCdc,
+        format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
         pool: pool,
       )
       begin
@@ -621,10 +621,10 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
 
   it "bridges NATS::Message callbacks via NatsMessageAdapter.bridge_callback and releases cleanly on empty payloads or cancellation" do
     with_checked_pool do |pool|
-      ch = Channel(Querious::StreamMessage).new(4)
-      cancel = Querious::CancellationToken.new
-      sender = Querious::StreamSender.new(ch, cancel)
-      cb = Querious::Connectors::NatsMessageAdapter.bridge_callback(tick_schema, sender, pool)
+      ch = Channel(Colonnade::StreamMessage).new(4)
+      cancel = Colonnade::CancellationToken.new
+      sender = Colonnade::StreamSender.new(ch, cancel)
+      cb = Colonnade::Connectors::NatsMessageAdapter.bridge_callback(tick_schema, sender, pool)
 
       # Empty payload -> skipped and released without sending
       cb.call(NATS::Message.new("ticks.bridge", "   "))
@@ -652,10 +652,10 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       sub_client = NATS::Client.new(mock_server.uri)
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
         # 1. auto_ack: true sends "+ACK" to the $JS.ACK reply_to subject
-        js_ack_tbl = Querious::Connectors::NatsSourceTable.new(
+        js_ack_tbl = Colonnade::Connectors::NatsSourceTable.new(
           sub_client,
           "js.orders.ack",
           tick_schema,
@@ -684,7 +684,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         pubs.any? { |p| p.subject == ack2 && p.payload == "+ACK" }.should be_true
 
         # 2. auto_ack: false does NOT send "+ACK"
-        js_noack_tbl = Querious::Connectors::NatsSourceTable.new(
+        js_noack_tbl = Colonnade::Connectors::NatsSourceTable.new(
           sub_client,
           "js.orders.noack",
           tick_schema,
@@ -742,8 +742,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         })
         consumer = NATS::JetStream::Consumer.from_json(consumer_json)
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        src = Querious::Connectors::NatsSourceTable.new(
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        src = Colonnade::Connectors::NatsSourceTable.new(
           sub_client,
           "ignored.when.consumer.set",
           tick_schema,
@@ -783,8 +783,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       sub_client = NATS::Client.new(mock_server.uri)
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        session.register_table("wild_ticks", Querious::Connectors::NatsSourceTable.new(sub_client, "markets.*.ticks", tick_schema))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session.register_table("wild_ticks", Colonnade::Connectors::NatsSourceTable.new(sub_client, "markets.*.ticks", tick_schema))
 
         stream = session.execute_stream(session.sql("SELECT seq, symbol FROM wild_ticks LIMIT 3"))
         ndjson_frame = [
@@ -830,8 +830,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       sub_client = NATS::Client.new(mock_server.uri)
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        raw_batch = Querious::Connectors::NdjsonCodec.parse_lines([
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        raw_batch = Colonnade::Connectors::NdjsonCodec.parse_lines([
           %({"seq":1,"symbol":"BTC","price":100.0}),
           %({"seq":2,"symbol":"ETH","price":200.0}),
           %({"seq":3,"symbol":"BTC","price":300.0}),
@@ -842,10 +842,10 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         raw_batch.release
 
         mem_tbl = session.register_batches("sel_ticks", tick_schema, [filtered_batch])
-        session.register_table("sink_target", Querious::Connectors::NatsSourceTable.new(sub_client, "ticks.sel", tick_schema))
+        session.register_table("sink_target", Colonnade::Connectors::NatsSourceTable.new(sub_client, "ticks.sel", tick_schema))
 
         stream = session.execute_stream(session.sql("SELECT seq FROM sink_target LIMIT 2"))
-        sink = Querious::Connectors::NatsSink.new(pub_client, "ticks.sel", batch_mode: false, flush: false)
+        sink = Colonnade::Connectors::NatsSink.new(pub_client, "ticks.sel", batch_mode: false, flush: false)
         written = sink.write_stream(session.execute_stream(session.sql("SELECT seq, symbol, price FROM sel_ticks")))
         pub_client.flush
         written.should eq(2_i64)
@@ -875,16 +875,16 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       mock_server = MockNatsServer.new
       client = NATS::Client.new(mock_server.uri)
       begin
-        core_tbl = Querious::Connectors::NatsSourceTable.new(
+        core_tbl = Colonnade::Connectors::NatsSourceTable.new(
           client,
           "events.core",
           tick_schema,
           queue_group: "g1",
         )
-        core_tbl.boundedness.should eq(Querious::Boundedness::Unbounded)
+        core_tbl.boundedness.should eq(Colonnade::Boundedness::Unbounded)
 
-        unbounded_plan = core_tbl.scan([0, 2], [] of Querious::LogicalExpr, nil).as(Querious::Connectors::NatsScanExec)
-        unbounded_plan.boundedness.should eq(Querious::Boundedness::Unbounded)
+        unbounded_plan = core_tbl.scan([0, 2], [] of Colonnade::LogicalExpr, nil).as(Colonnade::Connectors::NatsScanExec)
+        unbounded_plan.boundedness.should eq(Colonnade::Boundedness::Unbounded)
         unbounded_plan.children.should be_empty
         unbounded_plan.schema.column_names.should eq(["seq", "price"])
 
@@ -895,20 +895,20 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         desc_core.should contain(%|queue_group="g1"|)
         desc_core.should contain("projection=[seq, price]")
 
-        js_tbl = Querious::Connectors::NatsSourceTable.new(
+        js_tbl = Colonnade::Connectors::NatsSourceTable.new(
           client,
           "events.js",
           tick_schema,
-          format: Querious::Connectors::PayloadFormat::DebeziumCdc,
+          format: Colonnade::Connectors::PayloadFormat::DebeziumCdc,
           jetstream: true,
         )
-        bounded_plan = js_tbl.scan(nil, [] of Querious::LogicalExpr, 10_i64).as(Querious::Connectors::NatsScanExec)
-        bounded_plan.boundedness.should eq(Querious::Boundedness::Bounded)
+        bounded_plan = js_tbl.scan(nil, [] of Colonnade::LogicalExpr, 10_i64).as(Colonnade::Connectors::NatsScanExec)
+        bounded_plan.boundedness.should eq(Colonnade::Boundedness::Bounded)
         desc_js = String.build { |io| bounded_plan.describe(io) }
         desc_js.should contain("mode=jetstream")
         desc_js.should contain("fetch=10")
 
-        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         expect_raises(ArgumentError) do
           bounded_plan.execute(1, ctx)
         end
@@ -926,8 +926,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       sub_client = NATS::Client.new(mock_server.uri)
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        session.register_table("early_ticks", Querious::Connectors::NatsSourceTable.new(sub_client, "ticks.early", tick_schema))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session.register_table("early_ticks", Colonnade::Connectors::NatsSourceTable.new(sub_client, "ticks.early", tick_schema))
         stream = session.execute_stream(session.sql("SELECT seq, symbol, price FROM early_ticks"))
 
         unsubs_before = mock_server.unsub_count.get
@@ -942,7 +942,7 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
         first.release
         stream.close
         # Subsequent reads return EndOfStream cleanly
-        stream.next_message.should be_a(Querious::EndOfStream)
+        stream.next_message.should be_a(Colonnade::EndOfStream)
         # Double close is idempotent
         stream.close
         sub_client.flush
@@ -962,8 +962,8 @@ describe "Querious NATS Streaming Connector (FastNatsJsonDecoder, NatsMessageAda
       sub_client = NATS::Client.new(mock_server.uri)
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        session.register_table("sparse_ticks", Querious::Connectors::NatsSourceTable.new(sub_client, "ticks.sparse", tick_schema))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session.register_table("sparse_ticks", Colonnade::Connectors::NatsSourceTable.new(sub_client, "ticks.sparse", tick_schema))
         stream = session.execute_stream(session.sql("SELECT seq FROM sparse_ticks LIMIT 1"))
 
         # Publish empty/whitespace messages followed by a valid message

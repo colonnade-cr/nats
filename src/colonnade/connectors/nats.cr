@@ -1,9 +1,9 @@
 require "nats"
 require "nats/jetstream"
 require "sync"
-require "querious-connectors"
+require "colonnade-connectors"
 
-module Querious
+module Colonnade
   module Connectors
     # --------------------------------------------------------------------------
     # NATS & JetStream Streaming Connector (powered by jgaskins/nats)
@@ -18,7 +18,7 @@ module Querious
     #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
     # ])
-    # batch = Querious::Connectors::FastNatsJsonDecoder.decode(
+    # batch = Colonnade::Connectors::FastNatsJsonDecoder.decode(
     #   %({"id":1,"event":"click"}),
     #   schema,
     #   Arrow::MemoryPool.default,
@@ -940,13 +940,13 @@ module Querious
 
     # Lightweight adapter for decoding `NATS::Message` / `NATS::JetStream::Message`
     # payloads into off-GC `RecordBatch`es and bridging subscription callbacks to
-    # Querious `StreamSender`s.
+    # Colonnade `StreamSender`s.
     #
     # ```
-    # batch = Querious::Connectors::NatsMessageAdapter.decode_payload(
+    # batch = Colonnade::Connectors::NatsMessageAdapter.decode_payload(
     #   %({"id":42,"event":"signup"}),
     #   schema,
-    #   Querious::Connectors::PayloadFormat::Json,
+    #   Colonnade::Connectors::PayloadFormat::Json,
     # )
     # batch.release
     # ```
@@ -1028,15 +1028,15 @@ module Querious
     # balancing, and automatic JetStream message acknowledgement (`auto_ack`).
     #
     # ```
-    # require "querious-nats"
+    # require "colonnade-nats"
     #
     # nats = NATS::Client.new(URI.parse("nats://127.0.0.1:4222"))
     # schema = Arrow::Schema.new([
     #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
     # ])
-    # source = Querious::Connectors::NatsSourceTable.new(nats, "events.clicks", schema)
-    # session = Querious::Session.new
+    # source = Colonnade::Connectors::NatsSourceTable.new(nats, "events.clicks", schema)
+    # session = Colonnade::Session.new
     # session.register_table("clicks", source)
     # ```
     class NatsSourceTable
@@ -1107,13 +1107,13 @@ module Querious
     # optional column projection and `fetch` row-limit pushdown.
     #
     # ```
-    # exec = Querious::Connectors::NatsScanExec.new(
+    # exec = Colonnade::Connectors::NatsScanExec.new(
     #   nats,
     #   "events.clicks",
     #   schema,
     #   fetch: 100_i64,
     # )
-    # stream = exec.execute(0, Querious::TaskContext.new)
+    # stream = exec.execute(0, Colonnade::TaskContext.new)
     # stream.close
     # ```
     class NatsScanExec < ExecutionPlan
@@ -1404,7 +1404,7 @@ module Querious
     # subject via `NATS::Client#publish`, releasing every batch cleanly.
     #
     # ```
-    # sink = Querious::Connectors::NatsSink.new(nats, "events.filtered", batch_mode: false)
+    # sink = Colonnade::Connectors::NatsSink.new(nats, "events.filtered", batch_mode: false)
     # written = sink.write_stream(session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")))
     # ```
     class NatsSink
@@ -1464,7 +1464,7 @@ module Querious
       # Convenience class-level wrapper constructing a `NatsSink` and invoking `#write_stream`.
       #
       # ```
-      # written = Querious::Connectors::NatsSink.write_stream(
+      # written = Colonnade::Connectors::NatsSink.write_stream(
       #   session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")),
       #   nats,
       #   "events.filtered",
