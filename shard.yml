@@ -1,18 +1,18 @@
-name: querious-nats
+name: colonnade-nats
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  NATS and JetStream streaming source and sink connectors for Querious (powered by jgaskins/nats).
+  NATS and JetStream streaming source and sink connectors for Colonnade (powered by jgaskins/nats).
 
 crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  querious-connectors:
-    github: querious-cr/connectors
+  colonnade-connectors:
+    github: colonnade-cr/connectors
     branch: main
   nats:
     github: jgaskins/nats

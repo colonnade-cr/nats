@@ -1,6 +1,6 @@
-# Standalone live NATS + JetStream interoperability validation suite for `querious-nats`.
+# Standalone live NATS + JetStream interoperability validation suite for `colonnade-nats`.
 #
-# Run from `shards/querious-nats`:
+# Run from `shards/colonnade-nats`:
 #   crystal run -Dexecution_context interop/validate.cr
 #
 # Optional environment overrides:
@@ -9,7 +9,7 @@
 
 require "socket"
 require "uri"
-require "../src/querious-nats"
+require "../src/colonnade-nats"
 
 NATS_IMAGE = ENV["NATS_IMAGE"]? || "nats:2-alpine"
 
@@ -119,10 +119,10 @@ end
 cli = detect_container_cli
 port = find_free_port
 nats_url = "nats://127.0.0.1:#{port}"
-container_name = "querious-nats-interop-#{Process.pid}-#{Random.rand(100_000)}"
+container_name = "colonnade-nats-interop-#{Process.pid}-#{Random.rand(100_000)}"
 run_id = "#{Time.utc.to_unix_ms}_#{Random.rand(10_000)}"
 
-puts "=== querious-nats Live NATS + JetStream Interop Validation ==="
+puts "=== colonnade-nats Live NATS + JetStream Interop Validation ==="
 puts "Container CLI : #{cli}"
 puts "Image         : #{NATS_IMAGE}"
 puts "URL           : #{nats_url}"
@@ -171,7 +171,7 @@ begin
     sub1 = NATS::Client.new(URI.parse(nats_url))
     sub2 = NATS::Client.new(URI.parse(nats_url))
     begin
-      subject = "querious.interop.core.#{run_id}"
+      subject = "colonnade.interop.core.#{run_id}"
       ch = Channel(NATS::Message).new(16)
       subscription = sub1.subscribe(subject) { |msg| ch.send(msg) }
       sub1.flush
@@ -215,8 +215,8 @@ begin
       sub1.flush!
 
       # Queue group across 2 subscribers (no duplicates, distributed)
-      qsubj = "querious.interop.queue.#{run_id}"
-      qgroup = "querious-qgroup-#{run_id}"
+      qsubj = "colonnade.interop.queue.#{run_id}"
+      qgroup = "colonnade-qgroup-#{run_id}"
       qch = Channel(Tuple(Int32, Int32)).new(64)
       s1 = sub1.subscribe(qsubj, queue_group: qgroup) { |msg| qch.send({1, msg.data_string.to_i}) }
       s2 = sub2.subscribe(qsubj, queue_group: qgroup) { |msg| qch.send({2, msg.data_string.to_i}) }
@@ -256,8 +256,8 @@ begin
     client = NATS::Client.new(URI.parse(nats_url))
     begin
       js = client.jetstream
-      stream_name = "QUERIOUS_PULL_#{run_id}"
-      subject = "querious.js.pull.#{run_id}"
+      stream_name = "COLONNADE_PULL_#{run_id}"
+      subject = "colonnade.js.pull.#{run_id}"
 
       stream = js.stream.create(
         name: stream_name,
@@ -272,7 +272,7 @@ begin
         runner.assert_eq(ack.sequence, (i + 1).to_i64, "pub ack sequence")
       end
 
-      durable_pull = "querious_pull_#{run_id}"
+      durable_pull = "colonnade_pull_#{run_id}"
       pull_consumer = js.consumer.create(
         stream_name: stream_name,
         durable_name: durable_pull,
@@ -317,10 +317,10 @@ begin
       client = NATS::Client.new(URI.parse(nats_url))
       begin
         js = client.jetstream
-        stream_name = "QUERIOUS_PUSH_#{run_id}"
-        subject = "querious.js.events.#{run_id}"
-        deliver_subject = "querious.js.deliver.#{run_id}"
-        durable_push = "querious_push_#{run_id}"
+        stream_name = "COLONNADE_PUSH_#{run_id}"
+        subject = "colonnade.js.events.#{run_id}"
+        deliver_subject = "colonnade.js.deliver.#{run_id}"
+        durable_push = "colonnade_push_#{run_id}"
 
         js.stream.create(name: stream_name, subjects: [subject], storage: :memory)
         5.times do |i|
@@ -342,8 +342,8 @@ begin
           Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
         ])
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        js_table = Querious::Connectors::NatsSourceTable.new(
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        js_table = Colonnade::Connectors::NatsSourceTable.new(
           client,
           deliver_subject,
           ev_schema,
@@ -398,11 +398,11 @@ begin
           Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
         ])
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        subject = "querious.interop.ticks.#{run_id}"
-        session.register_table("nats_ticks", Querious::Connectors::NatsSourceTable.new(sub, subject, tick_schema))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        subject = "colonnade.interop.ticks.#{run_id}"
+        session.register_table("nats_ticks", Colonnade::Connectors::NatsSourceTable.new(sub, subject, tick_schema))
 
-        src_batch = Querious::Connectors::NdjsonCodec.parse_lines([
+        src_batch = Colonnade::Connectors::NdjsonCodec.parse_lines([
           %({"seq":1,"symbol":"BTC","price":60000.0}),
           %({"seq":2,"symbol":"ETH","price":3000.0}),
           %({"seq":3,"symbol":"BTC","price":61500.0}),
@@ -415,7 +415,7 @@ begin
           session.sql("SELECT seq, price FROM nats_ticks WHERE symbol = 'BTC' LIMIT 3")
         )
 
-        published = Querious::Connectors::NatsSink.write_stream(
+        published = Colonnade::Connectors::NatsSink.write_stream(
           session.execute_stream(session.sql("SELECT seq, symbol, price FROM seed_ticks")),
           pub,
           subject,
@@ -447,10 +447,10 @@ begin
           Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
         ])
-        cdc_subj = "querious.interop.cdc.#{run_id}"
+        cdc_subj = "colonnade.interop.cdc.#{run_id}"
         session.register_table(
           "nats_cdc",
-          Querious::Connectors::NatsSourceTable.new(sub, cdc_subj, cdc_schema, format: Querious::Connectors::PayloadFormat::DebeziumCdc),
+          Colonnade::Connectors::NatsSourceTable.new(sub, cdc_subj, cdc_schema, format: Colonnade::Connectors::PayloadFormat::DebeziumCdc),
         )
         cdc_stream = session.execute_stream(
           session.sql("SELECT region, SUM(amount) AS total FROM nats_cdc GROUP BY region EMIT CHANGES")
@@ -460,7 +460,7 @@ begin
         pub.publish(cdc_subj, %({"op":"u","before":{"region":"us","amount":120.0},"after":{"region":"us","amount":200.0}}))
         pub.flush
 
-        mv = Querious::MaterializedView.new(cdc_stream.schema)
+        mv = Colonnade::MaterializedView.new(cdc_stream.schema)
         begin
           2.times do
             msg = cdc_stream.next_message
