@@ -1,9 +1,9 @@
 require "nats"
 require "nats/jetstream"
 require "sync"
-require "colonnade-connectors"
+require "queryflow-connectors"
 
-module Colonnade
+module QueryFlow
   module Connectors
     # --------------------------------------------------------------------------
     # NATS & JetStream Streaming Connector (powered by jgaskins/nats)
@@ -18,7 +18,7 @@ module Colonnade
     #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
     # ])
-    # batch = Colonnade::Connectors::FastNatsJsonDecoder.decode(
+    # batch = QueryFlow::Connectors::FastNatsJsonDecoder.decode(
     #   %({"id":1,"event":"click"}),
     #   schema,
     #   Arrow::MemoryPool.default,
@@ -940,13 +940,13 @@ module Colonnade
 
     # Lightweight adapter for decoding `NATS::Message` / `NATS::JetStream::Message`
     # payloads into off-GC `RecordBatch`es and bridging subscription callbacks to
-    # Colonnade `StreamSender`s.
+    # QueryFlow `StreamSender`s.
     #
     # ```
-    # batch = Colonnade::Connectors::NatsMessageAdapter.decode_payload(
+    # batch = QueryFlow::Connectors::NatsMessageAdapter.decode_payload(
     #   %({"id":42,"event":"signup"}),
     #   schema,
-    #   Colonnade::Connectors::PayloadFormat::Json,
+    #   QueryFlow::Connectors::PayloadFormat::Json,
     # )
     # batch.release
     # ```
@@ -1028,15 +1028,15 @@ module Colonnade
     # balancing, and automatic JetStream message acknowledgement (`auto_ack`).
     #
     # ```
-    # require "colonnade-nats"
+    # require "queryflow-nats"
     #
     # nats = NATS::Client.new(URI.parse("nats://127.0.0.1:4222"))
     # schema = Arrow::Schema.new([
     #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
     # ])
-    # source = Colonnade::Connectors::NatsSourceTable.new(nats, "events.clicks", schema)
-    # session = Colonnade::Session.new
+    # source = QueryFlow::Connectors::NatsSourceTable.new(nats, "events.clicks", schema)
+    # session = QueryFlow::Session.new
     # session.register_table("clicks", source)
     # ```
     class NatsSourceTable
@@ -1107,13 +1107,13 @@ module Colonnade
     # optional column projection and `fetch` row-limit pushdown.
     #
     # ```
-    # exec = Colonnade::Connectors::NatsScanExec.new(
+    # exec = QueryFlow::Connectors::NatsScanExec.new(
     #   nats,
     #   "events.clicks",
     #   schema,
     #   fetch: 100_i64,
     # )
-    # stream = exec.execute(0, Colonnade::TaskContext.new)
+    # stream = exec.execute(0, QueryFlow::TaskContext.new)
     # stream.close
     # ```
     class NatsScanExec < ExecutionPlan
@@ -1404,7 +1404,7 @@ module Colonnade
     # subject via `NATS::Client#publish`, releasing every batch cleanly.
     #
     # ```
-    # sink = Colonnade::Connectors::NatsSink.new(nats, "events.filtered", batch_mode: false)
+    # sink = QueryFlow::Connectors::NatsSink.new(nats, "events.filtered", batch_mode: false)
     # written = sink.write_stream(session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")))
     # ```
     class NatsSink
@@ -1464,7 +1464,7 @@ module Colonnade
       # Convenience class-level wrapper constructing a `NatsSink` and invoking `#write_stream`.
       #
       # ```
-      # written = Colonnade::Connectors::NatsSink.write_stream(
+      # written = QueryFlow::Connectors::NatsSink.write_stream(
       #   session.execute_stream(session.sql("SELECT id, event FROM clicks LIMIT 10")),
       #   nats,
       #   "events.filtered",

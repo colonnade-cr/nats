@@ -1,6 +1,6 @@
-# colonnade-nats
+# queryflow-nats
 
-NATS and NATS JetStream streaming source (`NatsSourceTable`) and sink (`NatsSink`) connectors for [Colonnade](https://github.com/colonnade-cr/colonnade), powered by [`jgaskins/nats`](https://github.com/jgaskins/nats)—providing the Crystal equivalent of Arroyo's NATS/JetStream streaming connector for continuous SQL ingestion and output.
+NATS and NATS JetStream streaming source (`NatsSourceTable`) and sink (`NatsSink`) connectors for [QueryFlow](https://github.com/queryflow-cr/queryflow), powered by [`jgaskins/nats`](https://github.com/jgaskins/nats)—providing the Crystal equivalent of Arroyo's NATS/JetStream streaming connector for continuous SQL ingestion and output.
 
 ## Features
 
@@ -11,12 +11,12 @@ NATS and NATS JetStream streaming source (`NatsSourceTable`) and sink (`NatsSink
 
 ## Architecture / Built On
 
-`colonnade-nats` builds on the standalone [`jgaskins/nats`](https://github.com/jgaskins/nats) client (`NATS::Client` and `NATS::JetStream`) and `colonnade-connectors` (`PayloadFormat`, `PayloadDecoder`, `NdjsonCodec`). On top of `NATS::Client`, `colonnade-nats` adds:
+`queryflow-nats` builds on the standalone [`jgaskins/nats`](https://github.com/jgaskins/nats) client (`NATS::Client` and `NATS::JetStream`) and `queryflow-connectors` (`PayloadFormat`, `PayloadDecoder`, `NdjsonCodec`). On top of `NATS::Client`, `queryflow-nats` adds:
 
-- `Colonnade::Connectors::FastNatsJsonDecoder` — zero-DOM streaming JSON/NDJSON decoder writing directly into `Arrow::RecordBatch`es (with fallback to `PayloadDecoder`)
-- `Colonnade::Connectors::NatsMessageAdapter` — decodes `NATS::Message` / `NATS::JetStream::Message` payloads and bridges callbacks to `StreamSender`
-- `Colonnade::Connectors::NatsSourceTable` & `Colonnade::Connectors::NatsScanExec` — Core NATS and JetStream streaming `TableProvider` / `ExecutionPlan`
-- `Colonnade::Connectors::NatsSink` — `RecordBatchStream` publisher to NATS subjects
+- `QueryFlow::Connectors::FastNatsJsonDecoder` — zero-DOM streaming JSON/NDJSON decoder writing directly into `Arrow::RecordBatch`es (with fallback to `PayloadDecoder`)
+- `QueryFlow::Connectors::NatsMessageAdapter` — decodes `NATS::Message` / `NATS::JetStream::Message` payloads and bridges callbacks to `StreamSender`
+- `QueryFlow::Connectors::NatsSourceTable` & `QueryFlow::Connectors::NatsScanExec` — Core NATS and JetStream streaming `TableProvider` / `ExecutionPlan`
+- `QueryFlow::Connectors::NatsSink` — `RecordBatchStream` publisher to NATS subjects
 
 ## Installation
 
@@ -24,17 +24,17 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  colonnade-nats:
-    github: colonnade-cr/nats
+  queryflow-nats:
+    github: queryflow-cr/nats
     branch: main
 ```
 
-**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `colonnade-connectors` and TLS NATS connections).
+**Native prerequisites:** `libzstd-dev`, `pkg-config`, and `libssl-dev` (via `queryflow-connectors` and TLS NATS connections).
 
 ## Quick Example
 
 ```crystal
-require "colonnade-nats"
+require "queryflow-nats"
 
 nats = NATS::Client.new(URI.parse("nats://127.0.0.1:4222"))
 schema = Arrow::Schema.new([
@@ -42,10 +42,10 @@ schema = Arrow::Schema.new([
   Arrow::Field.new("event", Arrow::DataType.utf8_view, nullable: false),
 ])
 
-session = Colonnade::Session.new
-session.register_table("clicks", Colonnade::Connectors::NatsSourceTable.new(nats, "events.clicks", schema))
+session = QueryFlow::Session.new
+session.register_table("clicks", QueryFlow::Connectors::NatsSourceTable.new(nats, "events.clicks", schema))
 
-sink = Colonnade::Connectors::NatsSink.new(nats, "events.clicks.filtered")
+sink = QueryFlow::Connectors::NatsSink.new(nats, "events.clicks.filtered")
 plan = session.sql("SELECT id, event FROM clicks WHERE event = 'purchase' LIMIT 10")
 sink.write_stream(session.execute_stream(plan))
 ```

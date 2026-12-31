@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-nats"
+require "../src/queryflow-nats"
 
 module NatsBench
   struct BenchResult
@@ -129,10 +129,10 @@ module NatsBench
     results << measure("nats_json_batch_decode_50k", 50_000_i64, "msgs/s", warmup: 2, iterations: 8) do
       total_rows = 0_i64
       batch_messages.each do |msg|
-        batch = Colonnade::Connectors::NatsMessageAdapter.decode(
+        batch = QueryFlow::Connectors::NatsMessageAdapter.decode(
           msg,
           schema,
-          Colonnade::Connectors::PayloadFormat::Json,
+          QueryFlow::Connectors::PayloadFormat::Json,
           pool,
         )
         begin
@@ -148,10 +148,10 @@ module NatsBench
     results << measure("nats_single_msg_decode_10k", 10_000_i64, "msgs/s", warmup: 2, iterations: 8) do
       total_rows = 0_i64
       single_messages.each do |msg|
-        batch = Colonnade::Connectors::NatsMessageAdapter.decode(
+        batch = QueryFlow::Connectors::NatsMessageAdapter.decode(
           msg,
           schema,
-          Colonnade::Connectors::PayloadFormat::Json,
+          QueryFlow::Connectors::PayloadFormat::Json,
           pool,
         )
         begin
@@ -163,7 +163,7 @@ module NatsBench
       raise "Unexpected NATS single row count: #{total_rows}" unless total_rows == 10_000_i64
     end
 
-    report = BenchReport.new("colonnade-nats", results)
+    report = BenchReport.new("queryflow-nats", results)
     if json_mode
       puts report.to_json
     else
